@@ -161,3 +161,36 @@ def test_crypto_tamper_detected():
     bad = a[:-4] + ("AAAA" if a[-4:] != "AAAA" else "BBBB")
     with pytest.raises(CryptoError):
         decrypt_json(bad, "p", kid)
+
+
+async def test_paid_call_reads_tool_list_for_cost_before_spending():
+    """Production regression: a session that never listed tools priced every paid tool at 10000."""
+    from types import SimpleNamespace
+
+    from mcp.types import CallToolResult, TextContent
+
+    from jsi.db import session_scope
+    from jsi.providers.mcp_client import McpProvider
+
+    class Sess:
+        listed = 0
+
+        async def list_tools(self, cursor=None):
+            Sess.listed += 1
+            return SimpleNamespace(nextCursor=None, tools=[SimpleNamespace(
+                name="vidiq_tiktok_profile", description="Profile.\n\nCost: 5 credit(s) per call.", inputSchema={})])
+
+        async def call_tool(self, tool, args):
+            return CallToolResult(content=[TextContent(type="text", text="# @someone\nFollowers: 10")], isError=False)
+
+    async def tok():
+        return "x"
+    p = McpProvider("vidiq", "https://invalid.invalid/mcp", tok)
+    p.session = Sess()
+    out = await p.call("vidiq_tiktok_profile", {"handle": "someone"})
+    assert out.result.ok and Sess.listed == 1
+    await p.call("vidiq_tiktok_profile", {"handle": "someone"})
+    assert Sess.listed == 1  # listed once per session
+    with session_scope() as db:
+        from jsi import budget
+        assert budget.summary(db, "vidiq")["used_today"] == 10

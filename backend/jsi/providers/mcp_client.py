@@ -83,6 +83,7 @@ class McpProvider:
         self.server_info: Any = None
         self._stack: AsyncExitStack | None = None
         self._tools: dict[str, Any] = {}
+        self._discovered = False
         self.secrets = get_settings().secret_values
 
     async def __aenter__(self) -> "McpProvider":
@@ -190,6 +191,14 @@ class McpProvider:
             log("provider", "refused", provider=self.provider, tool=tool, reason="not on read allowlist")
             raise ToolRefused(f"{tool} is not on the {self.provider} read allowlist (call {cid})")
         BREAKER.check(self.provider)
+        if self.provider == "vidiq" and tool not in VIDIQ_FREE and tool not in self._tools and not self._discovered:
+            # Read the live tool list once per session so the stated credit cost is known before
+            # any paid call. A tool whose cost still cannot be read is refused by the budget guard.
+            self._discovered = True
+            try:
+                await self.discover()
+            except Exception as e:  # noqa: BLE001
+                log("provider", "discovery failed", provider=self.provider, error=type(e).__name__)
         cost = self.cost_of(tool)
         rid = None
         if cost > 0:
