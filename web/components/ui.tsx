@@ -33,7 +33,8 @@ const LABEL_TEXT: Record<string, string> = {
 };
 
 export function Label({ kind }: { kind: string }) {
-  return <span className={"label label-" + kind}>{LABEL_TEXT[kind] || kind}</span>;
+  const k = (kind || "").toLowerCase();
+  return <span className={"label label-" + k}>{LABEL_TEXT[k] || kind}</span>;
 }
 
 export function Confidence({ level }: { level: string }) {
@@ -92,3 +93,14 @@ export function Bars({ rows, max }: { rows: { key: string; pct: number }[]; max?
     </ul>
   );
 }
+
+export async function confirmCost(credits: number, what: string): Promise<boolean> {
+  return window.confirm(`${what}\n\nThis uses ${credits} vidIQ credits from your monthly budget. Continue?`);
+}
+
+export const HANDLE_STATUS: Record<string, { text: string; cls: string }> = {
+  verified: { text: "✓ confirmed", cls: "ok" },
+  unverified: { text: "checking soon", cls: "warn" },
+  not_found: { text: "not found: fix handle", cls: "bad" },
+  corrected: { text: "corrected", cls: "ok" },
+};

@@ -6,17 +6,19 @@ import { api, fmtNum, fmtWhen, setCsrf } from "@/lib/api";
 
 const ROADMAP = [
   { name: "Daily Content Radar, keywords, hashtags, sounds, timing, watchlist", phase: 2, status: "live" },
-  { name: "Inspiration analysis and small-creator breakout finder", phase: 3, status: "next" },
-  { name: "Upload, publishing package, caption Humanizer, post analytics", phase: 4, status: "planned" },
-  { name: "Editor, enhancement and auto-clipping", phase: 5, status: "planned (needs approval for a video worker)" },
-  { name: "Approval, scheduling, TikTok draft and Buffer evaluation", phase: 6, status: "planned (nothing is ever posted without your approval)" },
-  { name: "Algorithm lab: experiments and what-moved-the-needle", phase: 7, status: "planned" },
+  { name: "Inspiration analyzer, breakout finder, comparable-backed ideas", phase: 3, status: "live" },
+  { name: "Upload, publishing package, caption Humanizer, post-mortems", phase: 4, status: "live (AI rewrite needs an Anthropic key)" },
+  { name: "Clip finder, enhancement, 9:16 render", phase: 5, status: "live (turn on video processing in Studio)" },
+  { name: "Approval tied to the exact package, scheduling, manual posting", phase: 6, status: "live (JSI never posts for you)" },
+  { name: "Algorithm lab: experiments and attribution", phase: 7, status: "live" },
 ];
 
 export default function More() {
   const [c, setC] = useState<any>(null);
   const [jobs, setJobs] = useState<any>(null);
   const [settings, setSettings] = useState<any>(null);
+  const [plan, setPlan] = useState<any>(null);
+  const [health, setHealth] = useState<any>(null);
   const [err, setErr] = useState<unknown>(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState("");
@@ -25,6 +27,8 @@ export default function More() {
     api("/api/connections").then(setC).catch(setErr);
     api("/api/jobs").then(setJobs).catch(() => {});
     api("/api/settings").then(setSettings).catch(() => {});
+    api("/api/credits/plan").then(setPlan).catch(() => {});
+    api("/api/health/data").then(setHealth).catch(() => {});
   }, []);
   useEffect(() => {
     load();
@@ -58,7 +62,7 @@ export default function More() {
       <ErrorNote error={err} />
       {!c && !err && <Loading />}
       {c && (
-        <>
+        <div className="cols">
           <Card>
             <h3>TikTok</h3>
             {tok?.connected ? (
@@ -123,6 +127,42 @@ export default function More() {
               </>
             )}
           </Card>
+
+          {plan && c.vidiq.configured && (
+            <Card>
+              <h3>Credit plan</h3>
+              <p className="small">
+                <b>{plan.renewable ?? "?"}</b> renewable credits left, renewing in {plan.days_left} day{plan.days_left === 1 ? "" : "s"}.
+                {" "}{plan.addon ? `${plan.addon} add-on credits are kept untouched.` : ""}
+              </p>
+              <p className="small">
+                Automatic research: about <b>{plan.pace_per_day}</b> credits/day ({plan.today_auto} today) from a pool of {plan.auto_pool}.
+                {" "}{plan.reserve_released ? "The on-demand reserve is released because the cycle ends soon." : `${plan.reserve} credits held for on-demand tools.`}
+              </p>
+              <ul className="list compact small muted">{plan.rules.map((r: string) => <li key={r}>{r}</li>)}</ul>
+            </Card>
+          )}
+
+          {health && (
+            <Card>
+              <h3>Data health</h3>
+              <p className="small">
+                {health.ok ? <span className="up">All checks pass.</span> : <span className="down">{health.checks.filter((x: any) => !x.ok).length} check(s) need attention.</span>}
+                {" "}{health.counts.own_videos} posts, {health.counts.account_daily} days of account data, {health.counts.breakout_posts} breakout videos.
+              </p>
+              <details className="small">
+                <summary>Checks</summary>
+                <ul className="list compact">
+                  {health.checks.map((x: any) => (
+                    <li key={x.check} className="row">
+                      <span className="grow">{x.check}<div className="muted">{x.detail}</div></span>
+                      <span className={x.ok ? "up" : "down"}>{x.ok ? "ok" : "check"}</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            </Card>
+          )}
 
           <Card>
             <h3>Data collection</h3>
@@ -199,22 +239,30 @@ export default function More() {
             setCsrf(null);
             location.href = "/login";
           }}>Sign out</button>
-        </>
+        </div>
       )}
     </Shell>
   );
 }
 
 function SettingsCard({ settings, onSaved }: { settings: any; onSaved: () => void }) {
-  const [perDay, setPerDay] = useState<number>(settings.watchlist_creators_per_day ?? 2);
+  const plan = settings.vidiq_plan || {};
+  const [reserve, setReserve] = useState<number>(Math.round((plan.reserve_share ?? 0.3) * 100));
+  const [tz, setTz] = useState<string>(settings.activity_hours_tz || "");
   const [slots, setSlots] = useState<string>((settings.posting_slots_et || []).join(", "));
   const [err, setErr] = useState<unknown>(null);
   return (
     <Card>
       <h3>Settings</h3>
-      <label className="small">Creators refreshed per day (5 credits each)</label>
-      <select className="select" value={perDay} onChange={(e) => setPerDay(Number(e.target.value))}>
-        {[0, 1, 2, 3, 4].map((n) => <option key={n} value={n}>{n} ({n * 5} credits/day, about {n * 5 * 30}/month)</option>)}
+      <label className="small">vidIQ credits held back for on-demand tools (analyze, search, checks)</label>
+      <select className="select" value={reserve} onChange={(e) => setReserve(Number(e.target.value))}>
+        {[10, 20, 30, 40, 50].map((n) => <option key={n} value={n}>{n}% of your plan</option>)}
+      </select>
+      <label className="small">Follower-activity hours are in</label>
+      <select className="select" value={tz} onChange={(e) => setTz(e.target.value)}>
+        <option value="">Automatic (fit to your follower countries)</option>
+        <option value="UTC">UTC</option>
+        <option value="America/New_York">New York time</option>
       </select>
       <label className="small">Experiment posting slots (ET, 24h)</label>
       <input value={slots} onChange={(e) => setSlots(e.target.value)} placeholder="16:00, 19:00" />
@@ -222,12 +270,13 @@ function SettingsCard({ settings, onSaved }: { settings: any; onSaved: () => voi
       <button className="btn" onClick={async () => {
         setErr(null);
         try {
-          await api("/api/settings/watchlist_creators_per_day", { method: "PUT", body: perDay });
+          await api("/api/settings/vidiq_plan", { method: "PUT", body: { ...plan, reserve_share: reserve / 100 } });
+          await api("/api/settings/activity_hours_tz", { method: "PUT", body: tz || null });
           await api("/api/settings/posting_slots_et", { method: "PUT", body: slots.split(",").map((s) => s.trim()).filter(Boolean) });
           onSaved();
         } catch (e) { setErr(e); }
       }}>Save settings</button>
-      <p className="muted small">The vidIQ budget is capped at 100 credits a month and 20 a day. The app stops paid calls before it goes over.</p>
+      <p className="muted small">Hard caps still apply on top (monthly and daily credit limits); the app stops paid calls before it goes over.</p>
     </Card>
   );
 }

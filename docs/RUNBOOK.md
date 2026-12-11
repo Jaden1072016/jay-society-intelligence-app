@@ -13,10 +13,29 @@
 - To run a collection manually, open the app and go to More → Run collection now.
 - If TikTok shows "Needs reconnecting", go to More → Reconnect. You sign in on TikTok, and the app returns you to More.
 
-## Credits
-- Defaults: 100 per month, 20 per day, 10 per call, and 2 watchlist creators per day (10 credits).
-- Change the creator count under More → Settings.
-- The app refuses paid calls that would cross any cap or the live vidIQ balance.
+## Credits (vidIQ)
+- **Hard caps:** 100 per month, 20 per day, 10 per call. The app refuses any paid call that would cross a cap or the live balance.
+- **Credit plan** (More → Credit plan), recomputed daily from the free balance call:
+  - Only renewable credits are spent automatically. Add-on credits are never touched.
+  - 30% of the plan is held for on-demand tools: Analyze (10 credits), breakout search (5), handle check (5). Change it under More → Settings.
+  - The rest is paced evenly over the days left in the vidIQ cycle. The reserve is released 2 days before the reset, because unused renewable credits expire.
+  - Priority: (1) confirm unverified handles, (2) a weekly watchlist sweep (10 creators per 5-credit call), (3) breakout research per category, each category at most every 3 days.
+- **Optional AI caption rewrite:** add `ANTHROPIC_API_KEY` to `jsi-app` in Railway. It is capped at 300 calls a month (`HUMANIZER_MONTHLY_CALLS`). The free rules-based Humanizer always works.
+
+## Studio
+- **Video processing:** off by default. Turn it on in Studio. It runs FFmpeg inside `jsi-app`, with no extra service.
+- **Storage:** uploads go to a temporary disk unless a Railway volume is attached.
+  - With your approval: attach a small volume to `jsi-app`, mounted at `/data`.
+  - Set `STORAGE_DIR=/data/media` and `RAILWAY_RUN_UID=0` so the app user can write to it.
+  - Uploads and renders are deleted after 30 days.
+- **Posting:** always manual.
+  - Approval binds to a hash of the exact video, caption, hashtags, sound, time and action. Any edit voids it.
+  - At the scheduled time, the package moves to "Time to post". After you post in TikTok, the collector matches the new post and marks the package published.
+  - No TikTok write tool is on any allowlist.
+
+## Verifying production data
+- Every collection ends with a `data report` log line from `health`: row counts, date ranges, null rates, sanity checks and the activity-timezone fit. Read it in the Railway logs for `jsi-collector`.
+- The same report is shown under More → Data health and at `/api/health/data`.
 
 ## Cost guard
 - **Railway Hobby plan:** $5 fee including $5 of usage.

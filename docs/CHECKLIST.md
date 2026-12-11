@@ -33,17 +33,42 @@ Updated 2026-12-11. Legend: ✅ done and tested · 🟡 built, waiting on a depe
 | Watchlist: 13 seed creators (unverified until vidIQ resolves them), CRUD, rotation within budget, breakout detection | ✅ / 🟡 | 2 creators/day = 10 credits/day; first verification on first run |
 | Comment questions/ideas (no identities) | ✅ | Stats page |
 
-## Phase 3+ (preserved V2 scope)
-| Phase | Scope | Status |
+## Corrections (2026-12-11)
+| Item | Status | Notes |
 |---|---|---|
-| 3 | Inspiration analysis (vidIQ short-form breakdown), small-creator breakout finder (outlier search), pgvector similarity | ⏳ next. Outlier and short-form tools must be verified on the API-key surface first (5–10 credits each) |
-| 4 | Upload, publishing package (caption, hashtags, sound, time), Humanizer, post-performance analytics | ⏳. Humanizer needs an AI API key with a spend cap 🔒 |
-| 5 | Editor, enhancement, automatic clipping (clip score 25/20/20/15/10/10) | ⏳ 🔒. Needs a media worker (FFmpeg) and private storage |
-| 6 | Approval states (uploaded → … → confirmed published), scheduling, TikTok draft-to-inbox, Buffer evaluation | ⏳ 🔒. No publishing without explicit approval of the exact package |
-| 7 | Algorithm lab (experiments, attribution) | ⏳ |
+| Credit allocation | ✅ | Replaced "2 creators/day" with a paced plan. Renewable credits only; 30% on-demand reserve; released before reset. `tests/test_research.py` |
+| Watchlist handles | ✅ / 🟡 | Setup check: kaicenat, ishowspeed, jasontheween and lacy confirmed. `@ddg` was wrong; it is now `@pontiacmadeddg`. The remaining 8 are confirmed by a batched sweep and then per-handle look-ups within the plan. Unresolved ones are marked "not found: fix handle". |
+| Activity-hour timezone | ✅ | TikTok doesn't label it, and third-party guides disagree, though most say UTC. We now fit the hourly curve against the follower country mix. On the production-shaped curve UTC fits (r≈0.57) and ET does not (r≈−0.51). There is an owner override. |
+| Evidence-backed ideas | ✅ | Ideas cite real comparable breakout videos (link, views, outlier score, follower count). Hooks come from comparables (AI-suggested); templates are labelled. Ideas with no comparable get ×0.85 and low confidence. Sub-median "top posts" are never cited. |
+| Desktop layout | ✅ | Side rail at ≥960px, 1240px content, two-column cards (three at ≥1400px). Mobile is unchanged. Screenshots checked. |
+| OAuth return page | ✅ | The callback now returns to `/more`. |
+| Production data verification | ✅ | Data-health report logged after every run and shown in More. |
+
+## Phases 3-7
+| Phase | Item | Status |
+|---|---|---|
+| 3 | Breakout finder: daily topic research by category, ad-hoc search (5 credits, confirm), small-creator filter | ✅ |
+| 3 | Inspiration analyzer: vidIQ scene-by-scene breakdown (10 credits, confirm, async job poll) + similar breakouts | ✅ (unit) / 🟡 first live call |
+| 3 | Similarity | ✅ category + token overlap. pgvector was not needed at this data size, so no new DB extension. |
+| 4 | Upload (streamed, size-capped, type-checked, private, owner-only download) | ✅ |
+| 4 | Publishing package with research defaults (keywords, hashtag set, sound, best slot, evidence) | ✅ |
+| 4 | Humanizer: free rules; optional Claude rewrite with a monthly cap | ✅ / 🟡 AI needs `ANTHROPIC_API_KEY` |
+| 4 | Post-mortems (index vs recent median, completion, 3 s hold, sources, followers/1K views) | ✅ |
+| 5 | Clip finder with spec score 25/20/20/15/10/10, non-overlapping top 5 | ✅ |
+| 5 | Enhancement advice + render: 9:16 fill/fit, loudnorm, denoise, sharpen, color, jump cuts | ✅ |
+| 5 | Runs on `jsi-app` (FFmpeg in the image), owner toggle, one job at a time | ✅ / 🔒 toggle is yours |
+| 5 | Upload retention 30 days (cleanup job) | ✅ |
+| 5 | Persistent storage | 🔒 Needs your approval for a small Railway volume. Until then, files are temporary. |
+| 6 | Full state machine (uploaded → … → confirmed published), illegal moves refused | ✅ |
+| 6 | Approval bound to the package hash; edits void it; review shows exactly what is approved | ✅ |
+| 6 | Scheduling → "Time to post" → auto-confirm by caption match with the collected post | ✅ |
+| 6 | TikTok draft-to-inbox / direct post | 🔒 Not wired. Manual posting only, and no write tool is allowlisted. Needs separate approval. |
+| 6 | Buffer evaluation | Not adopted. Buffer would be a paid subscription and another party with posting rights. Manual posting with reminders covers the need at $0. |
+| 7 | Algorithm lab: views-index experiments (4 PM vs 7 PM, short vs long, keyword captions, owner-defined), bootstrap 90% CI, winner only when significant | ✅ |
+| 7 | Attribution: impression-source shares, early vs recent, correlation with wins | ✅ |
 
 ## Test results (latest)
-- **Backend:** 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
+- **Backend:** 108 passed (2026-12-11, after Phases 3–7). Earlier: 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
 - **Frontend:** TypeScript strict and `next build` pass. Mobile screenshots checked.
 - **Bugs found and fixed by tests:**
   - Failed logins were rolled back, so the rate limiter never triggered.

@@ -373,6 +373,8 @@ def comparables_for(db, category: str | None, text: str | None, limit: int = 5) 
     rows = db.scalars(select(BreakoutPost).where(BreakoutPost.observed_at >= now() - dt.timedelta(days=60))).all()
     scored = []
     for r in rows:
+        if r.outlier_score is not None and r.outlier_score < 1.5:
+            continue  # a creator's top post that did not beat their median is not evidence of a breakout
         toks = set(intel._norm(" ".join(filter(None, [r.caption, (r.analysis or {}).get("concept")]))).split())
         sim = len(q & toks) / len(q | toks) if q and toks else 0.0
         same = 1.0 if category and (r.query_key == category or category in (r.categories or [])) else 0.0

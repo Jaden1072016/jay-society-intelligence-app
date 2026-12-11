@@ -103,3 +103,41 @@ export function fmtSlot(hhmm: string | null | undefined): string {
 export function todayET(): string {
   return new Date().toLocaleDateString("en-US", { timeZone: TZ, weekday: "long", month: "long", day: "numeric" });
 }
+
+export async function csrfToken(): Promise<string | null> {
+  if (!csrf) await ensureSession();
+  return csrf;
+}
+
+export function uploadVideo(file: File, category: string, onProgress: (pct: number) => void): Promise<any> {
+  return csrfToken().then(
+    (token) =>
+      new Promise((resolve, reject) => {
+        const x = new XMLHttpRequest();
+        x.open("PUT", `/api/studio/uploads?filename=${encodeURIComponent(file.name)}${category ? `&category=${encodeURIComponent(category)}` : ""}`);
+        x.setRequestHeader("content-type", file.type || "video/mp4");
+        if (token) x.setRequestHeader("x-csrf-token", token);
+        x.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
+        x.onload = () => {
+          let j: any = {};
+          try { j = JSON.parse(x.responseText); } catch {}
+          if (x.status >= 200 && x.status < 300) resolve(j);
+          else reject(new ApiError(x.status, typeof j.detail === "string" ? j.detail : `Upload failed (${x.status})`));
+        };
+        x.onerror = () => reject(new ApiError(0, "Upload failed (network)"));
+        x.send(file);
+      }),
+  );
+}
+
+export function fmtDateTime(iso: string | null | undefined): string {
+  if (!iso) return "not scheduled";
+  return new Date(iso).toLocaleString("en-US", { timeZone: TZ, weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) + " ET";
+}
+
+export function fmtDur(s: number | null | undefined): string {
+  if (s == null) return "";
+  const m = Math.floor(s / 60);
+  const r = Math.round(s % 60);
+  return m ? `${m}:${String(r).padStart(2, "0")}` : `${r}s`;
+}
