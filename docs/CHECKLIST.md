@@ -42,7 +42,8 @@ Updated 2026-12-11. Legend: ✅ done and tested · 🟡 built, waiting on a depe
 | Evidence-backed ideas | ✅ | Ideas cite real comparable breakout videos (link, views, outlier score, follower count). Hooks come from comparables (AI-suggested); templates are labelled. Ideas with no comparable get ×0.85 and low confidence. Sub-median "top posts" are never cited. |
 | Desktop layout | ✅ | Side rail at ≥960px, 1240px content, two-column cards (three at ≥1400px). Mobile is unchanged. Screenshots checked. |
 | OAuth return page | ✅ | The callback now returns to `/more`. |
-| Production data verification | ✅ | Data-health report logged after every run and shown in More. |
+| Production data verification | ✅ | First production runs, 2026-12-11: 59 contiguous account days (Oct 13 to Dec 10), 20 of 20 posts, 0% nulls on post metrics, 58/59 days with hourly activity, no out-of-range values. Activity fits UTC (r=0.92 vs ET −0.15). Health report logged after every run and shown in More. |
+| First-run fixes | ✅ | Health crashed on days without activity (JSON null). Hashtag keywords with spaces were rejected by TikTok. vidIQ sessions never read stated costs, so every paid call was refused. Per-step and refusal logging added. |
 
 ## Phases 3-7
 | Phase | Item | Status |
