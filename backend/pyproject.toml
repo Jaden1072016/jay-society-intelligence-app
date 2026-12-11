@@ -1,0 +1,23 @@
+[project]
+name = "jsi"
+version = "0.1.0"
+description = "Jay Society Intelligence - private single-owner creator intelligence backend"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi==0.124.4",
+  "uvicorn[standard]==0.38.0",
+  "sqlalchemy==2.0.59",
+  "psycopg[binary]==3.2.13",
+  "alembic==1.17.2",
+  "mcp==1.30.0",
+  "httpx==0.29.0",
+  "cryptography==46.0.7",
+  "argon2-cffi==25.1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.4.2", "pytest-asyncio==1.5.0"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
