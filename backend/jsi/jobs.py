@@ -100,22 +100,39 @@ def _compact(steps: dict) -> dict:
     return out
 
 
-async def in_sessions(run: "Run", opener, steps: list) -> None:
+async def in_sessions(run: "Run", opener, steps: list, retries: int = 1) -> None:
     """Run each step in its own MCP session. A dropped connection cancels the MCP client's task
-    group (CancelledError, a BaseException); that must fail only the step, never the whole job."""
+    group (CancelledError, a BaseException); that must fail only the step, never the whole job.
+    A lost step is retried in a fresh session (steps skip work already stored, so this resumes)."""
     for name, fn in steps:
-        try:
-            async with opener(run.id) as p:
-                await run.step(name, lambda: fn(p))
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except BaseException as e:  # noqa: BLE001
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                task.uncancel()
-            run.failed += 1
-            run.summary["steps"][name] = {"ok": False, "error": f"session lost: {type(e).__name__}: {str(e)[:200]}"}
-            log("jobs", "step failed", step=name, error=f"session lost: {type(e).__name__}")
+        for attempt in range(retries + 1):
+            try:
+                async with opener(run.id) as p:
+                    await run.step(name, lambda: fn(p))
+                break
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as e:  # noqa: BLE001
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    task.uncancel()
+                if attempt < retries:
+                    log("jobs", "session lost, retrying", step=name, error=type(e).__name__)
+                    await asyncio.sleep(3)
+                    continue
+                run.failed += 1
+                run.summary["steps"][name] = {"ok": False, "error": f"session lost: {type(e).__name__}: {str(e)[:200]}"}
+                log("jobs", "step failed", step=name, error=f"session lost: {type(e).__name__}")
+
+
+def _done_recently(model, kind_field: str | None, kind, seed_field: str = "seed", hours: int = 1) -> set:
+    """Seeds already stored in the last hour, so a retried step resumes instead of duplicating rows."""
+    since = now() - dt.timedelta(hours=hours)
+    with session_scope() as db:
+        q = select(getattr(model, seed_field)).where(model.observed_at >= since)
+        if kind_field:
+            q = q.where(getattr(model, kind_field) == kind)
+        return set(db.scalars(q))
 
 
 # ------------------------------------------------------------------------------- TikTok steps
@@ -199,7 +216,11 @@ async def tt_posts(p: McpProvider, max_pages: int = 30) -> dict:
 async def tt_searches(p: McpProvider, categories: dict) -> dict:
     t = now()
     n = 0
+    done_lists = _done_recently(SearchSnapshot, None, None, seed_field="kind")
+    done_seeds = _done_recently(SearchSnapshot, "kind", "related")
     for kind, args in (("general", {"is_personalized": False}), ("personalized", {"is_personalized": True})):
+        if kind in done_lists:
+            continue
         o = await p.call("discovery_search", args)
         if o.result.ok:
             with session_scope() as db:
@@ -208,6 +229,8 @@ async def tt_searches(p: McpProvider, categories: dict) -> dict:
             n += 1
     seeds = sorted({s for c in categories.values() for s in c.get("seeds", [])})
     for s in seeds:
+        if s in done_seeds:
+            continue
         o = await p.call("discovery_search_recommend_get", {"query": s})
         if o.result.ok:
             with session_scope() as db:
@@ -221,7 +244,10 @@ async def tt_hashtags(p: McpProvider, categories: dict) -> dict:
     t = now()
     rows = 0
     seeds = sorted({s for c in categories.values() for s in c.get("seeds", [])} | {"jaysociety", "streamerclips"})
+    done = _done_recently(HashtagSnapshot, None, None)
     for s in seeds:
+        if s in done:
+            continue
         kw = re.sub(r"[^0-9A-Za-z_]", "", s)  # TikTok rejects keywords with spaces
         if not kw:
             continue

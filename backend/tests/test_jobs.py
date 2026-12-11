@@ -125,3 +125,27 @@ async def test_dropped_session_fails_only_its_step():
     assert run.summary["steps"]["a"]["ok"] is False and "session lost" in run.summary["steps"]["a"]["error"]
     assert run.summary["steps"]["b"] == {"ok": True, "rows": 3}
     await asyncio.sleep(0)  # the task is not left cancelled
+
+
+async def test_lost_session_is_retried_once_in_a_fresh_session(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from jsi import jobs
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(jobs.asyncio, "sleep", lambda *_a: real_sleep(0))
+    opened = []
+
+    @asynccontextmanager
+    async def opener(_run_id):
+        opened.append(1)
+        yield len(opened)
+
+    async def flaky(p):
+        if p == 1:
+            raise asyncio.CancelledError("Cancelled via cancel scope")
+        return {"rows": 2}
+
+    run = jobs.Run("daily", "test")
+    await jobs.in_sessions(run, opener, [("a", flaky)])
+    assert run.summary["steps"]["a"] == {"ok": True, "rows": 2} and len(opened) == 2 and run.failed == 0
