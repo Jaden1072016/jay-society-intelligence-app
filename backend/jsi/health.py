@@ -39,7 +39,8 @@ def report(db) -> dict:
     days_expected = (last_day - first_day).days + 1 if first_day and last_day else 0
     check("account days contiguous", days_expected == counts["account_daily"],
           f"{counts['account_daily']} rows for {days_expected} calendar days")
-    act_rows = db.scalars(select(AccountDaily.audience_activity).where(AccountDaily.audience_activity.is_not(None))).all()
+    # JSONB stores Python None as JSON null, which IS NOT NULL in SQL: filter in Python.
+    act_rows = [a for a in db.scalars(select(AccountDaily.audience_activity)).all() if a]
     check("activity has 24 hours", all(len(a) == 24 for a in act_rows) if act_rows else False,
           f"{len(act_rows)} days with hourly activity")
     neg = db.scalar(select(func.count()).select_from(OwnVideoSnapshot).where(
@@ -70,7 +71,7 @@ def report(db) -> dict:
             "post.retention": _null_rate(db, OwnVideoSnapshot, OwnVideoSnapshot.retention),
             "post.sources": _null_rate(db, OwnVideoSnapshot, OwnVideoSnapshot.impression_sources),
             "day.views": _null_rate(db, AccountDaily, AccountDaily.video_views),
-            "day.activity": _null_rate(db, AccountDaily, AccountDaily.audience_activity),
+            "day.activity": (round(1 - len(act_rows) / counts["account_daily"], 3) if counts["account_daily"] else None),
         },
         "account": {"followers": snap.followers_count if snap else None, "videos": snap.videos_count if snap else None,
                     "observed_at": snap.observed_at.isoformat() if snap else None},

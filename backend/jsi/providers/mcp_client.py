@@ -187,6 +187,7 @@ class McpProvider:
         allow = allowlist_for(self.provider)
         if tool not in allow or looks_like_write(tool):
             cid = self._record(tool, args, "refused", f"{tool} not on {self.provider} read allowlist", 0)
+            log("provider", "refused", provider=self.provider, tool=tool, reason="not on read allowlist")
             raise ToolRefused(f"{tool} is not on the {self.provider} read allowlist (call {cid})")
         BREAKER.check(self.provider)
         cost = self.cost_of(tool)
@@ -197,6 +198,7 @@ class McpProvider:
                     rid = budget.reserve(db, self.provider, cost, note=tool)
             except budget.BudgetRefused as e:
                 self._record(tool, args, "refused", f"budget: {e}", 0)
+                log("provider", "refused", provider=self.provider, tool=tool, reason=f"budget: {e}"[:200])
                 raise ToolRefused(f"budget refused {tool}: {e}") from None
             retries = 0  # never auto-retry a paid call
         attempt = 0

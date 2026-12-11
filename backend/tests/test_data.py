@@ -209,3 +209,18 @@ def test_radar_builds_ranked_evidence_backed_ideas():
             assert i.post_time_et
         gta = [i for i in ideas if i.category == "gta"]
         assert gta and gta[0].components["own_history"]["value"] > 0.5  # GTA is the account's best category
+
+
+def test_health_report_tolerates_days_without_activity():
+    """Production regression: days with no hourly activity are stored as JSON null."""
+    from jsi import health
+    from jsi.models import AccountDaily
+    now = dt.datetime.now(UTC)
+    with session_scope() as db:
+        db.add(AccountDaily(date=dt.date(2026, 12, 1), first_observed_at=now, last_observed_at=now, audience_activity=None))
+        db.add(AccountDaily(date=dt.date(2026, 12, 2), first_observed_at=now, last_observed_at=now,
+                            audience_activity=[{"hour": h, "count": 1} for h in range(24)]))
+    with session_scope() as db:
+        rep = health.report(db)
+    assert rep["null_rates"]["day.activity"] == 0.5
+    assert next(c for c in rep["checks"] if c["check"] == "activity has 24 hours")["ok"]

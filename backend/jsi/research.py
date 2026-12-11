@@ -274,7 +274,8 @@ async def run_daily(p: McpProvider) -> dict:
     done: list[dict] = []
     spent = 0
     if not plan["enabled"]:
-        return {"plan": plan, "done": [], "note": "vidIQ budget disabled"}
+        return {"plan": {k: plan[k] for k in ("today_auto", "verify_budget", "days_left", "auto_pool", "reserve")},
+                "done": [], "note": "vidIQ paid calls are disabled in settings"}
     try:
         # 1. handle verification (may use the verification budget, which is above the daily pace)
         vb = plan["verify_budget"]
@@ -308,6 +309,8 @@ async def run_daily(p: McpProvider) -> dict:
             spent += CALL
     except ToolRefused as e:
         done.append({"task": "stopped", "reason": str(e)[:200]})
+    log("research", "done", spent_estimate=spent, tasks=[d.get("task") for d in done],
+        unverified=len(unverified), due_sweep=len(due_sweep))
     return {"plan": {k: plan[k] for k in ("today_auto", "verify_budget", "days_left", "auto_pool", "reserve")},
             "done": done, "spent_estimate": spent}
 

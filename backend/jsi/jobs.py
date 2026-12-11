@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import re
 import sys
 import traceback
 from typing import Any, Awaitable, Callable
@@ -76,8 +77,27 @@ class Run:
         with session_scope() as db:
             r = db.get(JobRun, self.id)
             r.status, r.finished_at, r.summary = st, now(), self.summary
-        log("jobs", "finished", job=self.job, status=st, run_id=self.id)
+        log("jobs", "finished", job=self.job, status=st, run_id=self.id, steps=_compact(self.summary["steps"]))
         return {"run_id": self.id, "status": st, **self.summary}
+
+
+def _compact(steps: dict) -> dict:
+    """Short, non-sensitive step outcomes for the log: counts, statuses and error texts only."""
+    out: dict[str, Any] = {}
+    for name, r in steps.items():
+        c: dict[str, Any] = {"ok": r.get("ok")}
+        for k, v in r.items():
+            if k in ("error", "refused", "skipped", "note", "reason"):
+                c[k] = str(v)[:160]
+            elif isinstance(v, (int, float)) and not isinstance(v, bool):
+                c[k] = v
+        if isinstance(r.get("done"), list):
+            c["tasks"] = [{k: t.get(k) for k in ("task", "status", "posts", "new", "reason") if t.get(k) is not None}
+                          for t in r["done"]][:12]
+        if isinstance(r.get("plan"), dict):
+            c["plan"] = {k: v for k, v in r["plan"].items() if isinstance(v, (int, float))}
+        out[name] = c
+    return out
 
 
 # ------------------------------------------------------------------------------- TikTok steps
@@ -184,7 +204,10 @@ async def tt_hashtags(p: McpProvider, categories: dict) -> dict:
     rows = 0
     seeds = sorted({s for c in categories.values() for s in c.get("seeds", [])} | {"jaysociety", "streamerclips"})
     for s in seeds:
-        o = await p.call("account_user_hashtag_suggestion_get", {"keyword": s, "language": "en"})
+        kw = re.sub(r"[^0-9A-Za-z_]", "", s)  # TikTok rejects keywords with spaces
+        if not kw:
+            continue
+        o = await p.call("account_user_hashtag_suggestion_get", {"keyword": kw, "language": "en"})
         if not o.result.ok:
             continue
         with session_scope() as db:
