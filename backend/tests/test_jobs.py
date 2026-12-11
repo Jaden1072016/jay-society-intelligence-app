@@ -101,3 +101,27 @@ async def test_balance_recorded():
     with session_scope() as db:
         assert budget.summary(db, "vidiq")
         assert db.get(budget.Budget, "vidiq").provider_balance == 120
+
+
+async def test_dropped_session_fails_only_its_step():
+    """Production regression: a dropped MCP connection raised CancelledError and killed the whole job."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from jsi import jobs
+
+    @asynccontextmanager
+    async def opener(_run_id):
+        yield object()
+
+    async def drops(_p):
+        raise asyncio.CancelledError("Cancelled via cancel scope")
+
+    async def works(_p):
+        return {"rows": 3}
+
+    run = jobs.Run("daily", "test")
+    await jobs.in_sessions(run, opener, [("a", drops), ("b", works)])
+    assert run.summary["steps"]["a"]["ok"] is False and "session lost" in run.summary["steps"]["a"]["error"]
+    assert run.summary["steps"]["b"] == {"ok": True, "rows": 3}
+    await asyncio.sleep(0)  # the task is not left cancelled

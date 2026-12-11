@@ -100,6 +100,24 @@ def _compact(steps: dict) -> dict:
     return out
 
 
+async def in_sessions(run: "Run", opener, steps: list) -> None:
+    """Run each step in its own MCP session. A dropped connection cancels the MCP client's task
+    group (CancelledError, a BaseException); that must fail only the step, never the whole job."""
+    for name, fn in steps:
+        try:
+            async with opener(run.id) as p:
+                await run.step(name, lambda: fn(p))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:  # noqa: BLE001
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                task.uncancel()
+            run.failed += 1
+            run.summary["steps"][name] = {"ok": False, "error": f"session lost: {type(e).__name__}: {str(e)[:200]}"}
+            log("jobs", "step failed", step=name, error=f"session lost: {type(e).__name__}")
+
+
 # ------------------------------------------------------------------------------- TikTok steps
 async def tt_account(p: McpProvider) -> dict:
     today = dt.date.today()
@@ -366,29 +384,23 @@ async def daily(trigger: str = "cron") -> dict:
         run = Run("daily", trigger)
         tt = token_status()
         if tt.get("connected") and tt.get("status") != "needs_reconnect":
-            try:
-                async with adapters.tiktok(run.id) as p:
-                    await run.step("tiktok_account", lambda: tt_account(p))
-                    await run.step("tiktok_posts", lambda: tt_posts(p))
-                    await run.step("tiktok_searches", lambda: tt_searches(p, categories))
-                    await run.step("tiktok_hashtags", lambda: tt_hashtags(p, categories))
-                    await run.step("tiktok_sounds", lambda: tt_sounds(p))
-                    await run.step("tiktok_comments", lambda: tt_comments(p))
-                    await run.step("tiktok_weekly", lambda: tt_weekly(p))
-            except Exception as e:  # noqa: BLE001
-                run.failed += 1
-                run.summary["steps"]["tiktok_session"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
+            await in_sessions(run, adapters.tiktok, [
+                ("tiktok_account", tt_account),
+                ("tiktok_posts", tt_posts),
+                ("tiktok_searches", lambda p: tt_searches(p, categories)),
+                ("tiktok_hashtags", lambda p: tt_hashtags(p, categories)),
+                ("tiktok_sounds", tt_sounds),
+                ("tiktok_comments", tt_comments),
+                ("tiktok_weekly", tt_weekly),
+            ])
         else:
             run.summary["steps"]["tiktok"] = {"ok": False, "skipped": "TikTok not connected"}
         if s.vidiq_api_key:
-            try:
-                async with adapters.vidiq(run.id) as p:
-                    await run.step("vidiq_balance", lambda: vq_balance(p))
-                    from . import research
-                    await run.step("vidiq_research", lambda: research.run_daily(p))
-            except Exception as e:  # noqa: BLE001
-                run.failed += 1
-                run.summary["steps"]["vidiq_session"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
+            from . import research
+            await in_sessions(run, adapters.vidiq, [
+                ("vidiq_balance", vq_balance),
+                ("vidiq_research", research.run_daily),
+            ])
         else:
             run.summary["steps"]["vidiq"] = {"ok": False, "skipped": "VIDIQ_API_KEY not set"}
         try:
