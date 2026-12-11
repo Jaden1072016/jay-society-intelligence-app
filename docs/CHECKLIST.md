@@ -45,6 +45,18 @@ Updated 2026-12-11. Legend: ✅ done and tested · 🟡 built, waiting on a depe
 | Production data verification | ✅ | First production runs, 2026-12-11: 59 contiguous account days (Oct 13 to Dec 10), 20 of 20 posts, 0% nulls on post metrics, 58/59 days with hourly activity, no out-of-range values. Activity fits UTC (r=0.92 vs ET −0.15). Health report logged after every run and shown in More. |
 | First-run fixes | ✅ | Health crashed on days without activity (JSON null). Hashtag keywords with spaces were rejected by TikTok. vidIQ sessions never read stated costs, so every paid call was refused. Per-step and refusal logging added. |
 
+## Radar 3 correction (2026-12-11)
+- [x] Audit of production radar-2 ideas: 1 of 10 relevant ("monkey app rizz"); root causes recorded (trending phrases as ideas, substring relevance at 0.3, stock sounds at fixed 0.55, renormalised missing data, no category research)
+- [x] Audience profile v2 (US, English, 18-29, personality-driven entertainment, new-audience goal) and 10 categories, each with its own audience, research query, match phrases, seeds and priority
+- [x] Profile and categories editable in More, validated server-side (owner edits are never overwritten by default upgrades)
+- [x] Brand and viewer gate (`fit.py`) applied before ranking: category match, exclusion and sensitive terms, viewer fit >= 0.5
+- [x] Targeted vidIQ category research with follower tiers <100K / <25K / <5K; research before handle checks; bootstrap allowance
+- [x] Breakout vs ordinary-post contrast (weekly)
+- [x] Ideas only from researched breakouts; thin evidence labelled speculative; up to 7 ideas, max 2 per category
+- [x] Full brief per idea (fit, inspiration links + metrics, opportunity, hook, steps, length, caption, keywords, hashtags, sound, post time, confidence, freshness)
+- [x] vidIQ comparables tested: video-chat query 5/10 on brand after gate, GTA RP 8/8
+- [ ] Production regeneration with research credits (daily cap resets 00:00 UTC)
+
 ## Phases 3-7
 | Phase | Item | Status |
 |---|---|---|
@@ -69,7 +81,7 @@ Updated 2026-12-11. Legend: ✅ done and tested · 🟡 built, waiting on a depe
 | 7 | Attribution: impression-source shares, early vs recent, correlation with wins | ✅ |
 
 ## Test results (latest)
-- **Backend:** 108 passed (2026-12-11, after Phases 3–7). Earlier: 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
+- **Backend:** 116 passed (2026-12-11, radar 3). Earlier: 108 passed (after Phases 3–7). Earlier: 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
 - **Frontend:** TypeScript strict and `next build` pass. Mobile screenshots checked.
 - **Bugs found and fixed by tests:**
   - Failed logins were rolled back, so the rate limiter never triggered.
