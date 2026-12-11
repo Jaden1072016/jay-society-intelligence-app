@@ -406,6 +406,23 @@ async def daily(trigger: str = "cron") -> dict:
                 exps = lab.run_all(db)
             return {"dispatched": len(due), "confirmed_published": len(matched), "experiments": exps}
 
+        async def _audit() -> dict:
+            from . import audit, radar
+            with session_scope() as db:
+                cur = audit.latest(db, version=radar.VERSION)
+                base = audit.latest(db, exclude_version=radar.VERSION)
+                out = {}
+                for label, r in (("baseline", base), ("current", cur)):
+                    if r is None:
+                        continue
+                    a = audit.run_audit(db, r)
+                    log("radar_audit", f"{label} run", run_id=a["run_id"], version=a["version"], inputs=a["inputs"])
+                    for idea in a["ideas"]:
+                        log("radar_audit", f"{label} idea", run_id=a["run_id"], **idea)
+                    out[label] = a["run_id"]
+            return out
+
+        await run.step("radar_audit", _audit)
         await run.step("studio_lab", _studio_and_lab)
 
         async def _health() -> dict:
