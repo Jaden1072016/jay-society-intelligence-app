@@ -8,6 +8,8 @@ Production hardening vs. the Phase 0 probe:
 """
 from __future__ import annotations
 
+import asyncio
+
 import base64
 import datetime as dt
 import hashlib
@@ -199,38 +201,60 @@ async def get_access_token(force_refresh: bool = False) -> str:
     return await _refresh(version_seen, force_refresh)
 
 
+_REFRESH_LOCK: asyncio.Lock | None = None
+
+
+def _refresh_lock() -> asyncio.Lock:
+    global _REFRESH_LOCK
+    if _REFRESH_LOCK is None:
+        _REFRESH_LOCK = asyncio.Lock()
+    return _REFRESH_LOCK
+
+
 async def _refresh(version_seen: int, force: bool) -> str:
-    with session_scope() as db:
-        # Transaction-scoped advisory lock: concurrent refreshers queue here.
-        db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": LOCK_KEY})
-        t = db.execute(select(OAuthToken).where(OAuthToken.provider == PROVIDER).with_for_update()).scalar_one()
-        tokens = decrypt_json(t.ciphertext, "oauth_token:tiktok", t.key_id)
-        if t.version != version_seen and not force:
-            return tokens["access_token"]  # someone else refreshed while we waited
-        if not tokens.get("refresh_token"):
-            raise OAuthError("no refresh token stored; reconnect TikTok")
-        client = db.get(OAuthClient, t.client_row_id)
-        client_id = decrypt_json(client.client_enc, "oauth_client:tiktok", client.key_id)["client_id"]
-        try:
+    # In-process single flight first (a blocking DB lock inside the event loop would deadlock),
+    # then a Postgres advisory lock to serialize against the other service (web vs cron).
+    async with _refresh_lock():
+        return await _refresh_locked(version_seen, force)
+
+
+async def _refresh_locked(version_seen: int, force: bool) -> str:
+    try:
+        with session_scope() as db:
+            # Transaction-scoped advisory lock: serializes against the other service (web vs cron)
+            # for the whole read-refresh-write, so a refresh token is never used twice concurrently.
+            db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": LOCK_KEY})
+            t = db.execute(select(OAuthToken).where(OAuthToken.provider == PROVIDER).with_for_update()).scalar_one()
+            tokens = decrypt_json(t.ciphertext, "oauth_token:tiktok", t.key_id)
+            if t.version != version_seen and not force:
+                return tokens["access_token"]  # someone else refreshed while we waited
+            if not tokens.get("refresh_token"):
+                raise OAuthError("no refresh token stored; reconnect TikTok")
+            client = db.get(OAuthClient, t.client_row_id)
+            client_id = decrypt_json(client.client_enc, "oauth_client:tiktok", client.key_id)["client_id"]
             j = await _token_request({"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"],
                                       "client_id": client_id})
-        except OAuthError as e:
-            t.last_refresh_error = str(e)[:300]
+            rotated = bool(j.get("refresh_token")) and j.get("refresh_token") != tokens["refresh_token"]
+            new = {"access_token": j["access_token"], "refresh_token": j.get("refresh_token") or tokens["refresh_token"]}
+            t.ciphertext, t.key_id = encrypt_json(new, "oauth_token:tiktok")
+            for k, v in _token_fields(j).items():
+                if v is not None or k == "access_expires_at":
+                    setattr(t, k, v)
+            t.refreshed_at, t.refresh_count, t.version = _now(), t.refresh_count + 1, t.version + 1
+            t.last_refresh_error = None
+            log("oauth", "tiktok refreshed", rotated=rotated, refresh_count=t.refresh_count)
+            return new["access_token"]
+    except OAuthError as e:
+        # recorded in its own transaction (the refresh transaction rolled back) so the UI shows it
+        with session_scope() as db:
+            t = db.get(OAuthToken, PROVIDER)
+            if t:
+                t.last_refresh_error = str(e)[:300]
             conn = db.get(ProviderConnection, PROVIDER)
             if conn:
                 conn.status, conn.last_error, conn.last_error_at = "needs_reconnect", str(e)[:300], _now()
-            log("oauth", "tiktok refresh failed", error=str(e)[:200])
-            raise
-        rotated = bool(j.get("refresh_token")) and j.get("refresh_token") != tokens["refresh_token"]
-        new = {"access_token": j["access_token"], "refresh_token": j.get("refresh_token") or tokens["refresh_token"]}
-        t.ciphertext, t.key_id = encrypt_json(new, "oauth_token:tiktok")
-        for k, v in _token_fields(j).items():
-            if v is not None or k == "access_expires_at":
-                setattr(t, k, v)
-        t.refreshed_at, t.refresh_count, t.version = _now(), t.refresh_count + 1, t.version + 1
-        t.last_refresh_error = None
-        log("oauth", "tiktok refreshed", rotated=rotated, refresh_count=t.refresh_count)
-        return new["access_token"]
+        log("oauth", "tiktok refresh failed", error=str(e)[:200])
+        raise
 
 
 def disconnect() -> None:

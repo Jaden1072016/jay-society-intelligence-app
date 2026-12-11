@@ -414,3 +414,36 @@ class CompetitorVideoSnapshot(Base):
     provider: Mapped[str] = mapped_column(String(16), default="vidiq")
     source_call_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("provider_calls.id", ondelete="SET NULL"))
     __table_args__ = (UniqueConstraint("video_id", "observed_at"),)
+
+
+# ---------------------------------------------------------------- intelligence outputs
+class RadarRun(Base):
+    """One Daily Content Radar build (America/New_York date)."""
+    __tablename__ = "radar_runs"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    date_et: Mapped[dt.date] = mapped_column(Date, index=True)
+    built_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    inputs: Mapped[dict | None] = mapped_column(JSONB)  # data freshness + counts used
+    timing: Mapped[dict | None] = mapped_column(JSONB)  # posting-time recommendation
+    algorithm_version: Mapped[str] = mapped_column(String(16), default="radar-1")
+
+
+class RadarIdea(Base):
+    __tablename__ = "radar_ideas"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("radar_runs.id", ondelete="CASCADE"), index=True)
+    rank: Mapped[int] = mapped_column(Integer)
+    category: Mapped[str] = mapped_column(String(40))
+    kind: Mapped[str] = mapped_column(String(24))  # search_trend|sound|creator_format|own_winner
+    title: Mapped[str] = mapped_column(String(300))
+    action: Mapped[str] = mapped_column(Text)  # the one-line "do this"
+    hook: Mapped[str | None] = mapped_column(Text)  # AI-suggested / template (labelled)
+    score: Mapped[float] = mapped_column(Float)
+    confidence: Mapped[str] = mapped_column(String(12))  # high|medium|low
+    components: Mapped[dict] = mapped_column(JSONB)  # each: {value, weight, label: measured|estimated|hypothesis|missing}
+    evidence: Mapped[list] = mapped_column(JSONB)  # [{text, label, source, observed_at, ref}]
+    hashtags: Mapped[list | None] = mapped_column(JSONB)
+    keywords: Mapped[list | None] = mapped_column(JSONB)
+    sound: Mapped[dict | None] = mapped_column(JSONB)
+    post_time_et: Mapped[str | None] = mapped_column(String(8))
+    status: Mapped[str] = mapped_column(String(12), default="new")  # new|saved|dismissed|used
