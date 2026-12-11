@@ -130,19 +130,26 @@ def own_history_score(cat: str, perf: dict) -> tuple[float | None, str]:
 
 # ------------------------------------------------------------------------------- posting times
 def posting_times(db: Session, experiment_slots: list[str]) -> dict:
-    """Combine follower activity (measured; hour timezone unverified, assumed UTC) with own-post
-    performance by ET posting hour (estimated). Returns top windows + experiment slots."""
+    """Combine follower activity (measured) with own-post performance by ET posting hour (estimated).
+    The activity hours' clock is decided by `activity_timezone_fit` (TikTok does not label it;
+    third-party guides mostly say UTC) and can be overridden with the `activity_hours_tz` setting."""
+    from .models import AccountSnapshot, Setting
     since = dt.date.today() - dt.timedelta(days=21)
     acts = db.scalars(select(AccountDaily.audience_activity).where(AccountDaily.date >= since)).all()
     hourly = defaultdict(list)
     for a in acts:
         for h in a or []:
-            hourly[h["hour"]].append(h["count"])
+            hourly[int(h["hour"])].append(h["count"])
+    mean_hourly = {h: statistics.mean(c) for h, c in hourly.items()}
+    snap = db.scalars(select(AccountSnapshot).order_by(AccountSnapshot.observed_at.desc()).limit(1)).first()
+    fit = activity_timezone_fit(mean_hourly, snap.audience_countries if snap else None)
+    override = db.get(Setting, "activity_hours_tz")
+    tz_name = (override.value if override and override.value in ("UTC", "America/New_York") else None) or fit["basis"]
+    src_tz = UTC if tz_name == "UTC" else ET
     activity_et = {}
-    ref = dt.datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
-    for h, counts in hourly.items():
-        et_h = ref.replace(hour=h).astimezone(ET).hour
-        activity_et[et_h] = round(statistics.mean(counts), 1)
+    ref = dt.datetime.now(src_tz).replace(minute=0, second=0, microsecond=0)
+    for h, m in mean_hourly.items():
+        activity_et[ref.replace(hour=h).astimezone(ET).hour] = round(m, 1)
     vids = own_video_table(db)
     perf_by_hour = defaultdict(list)
     for v in vids:
@@ -164,8 +171,12 @@ def posting_times(db: Session, experiment_slots: list[str]) -> dict:
         "experiment_slots_et": experiment_slots,
         "activity_by_hour_et": [{"hour": h, "avg": activity_et[h]} for h in sorted(activity_et)],
         "own_index_by_hour_et": perf_index,
+        "activity_timezone": {**fit, "used": tz_name, "overridden": bool(override and override.value)},
         "notes": [
-            "Follower activity hours are reported without a timezone; treated as UTC (hypothesis, verify).",
+            f"TikTok reports follower activity by hour without a timezone. We read it as {tz_name}"
+            + (" (your override)." if override and override.value else f" ({fit.get('note') or 'default; most guides say UTC'}).")
+            + " Times shown here are converted to New York time.",
+            "Your followers are spread across many countries, so the peak reflects all of them, not only US viewers.",
             "Own-performance by hour needs 2+ posts per hour to count; few posts means low confidence.",
         ],
         "confidence": "medium" if len(acts) >= 7 and perf_index else ("low" if acts else "none"),
@@ -336,3 +347,71 @@ def sound_climbers(db: Session, limit: int = 10) -> list[dict]:
 
 def watchlist(db: Session) -> list[Creator]:
     return list(db.scalars(select(Creator).order_by(Creator.active.desc(), Creator.handle)))
+
+
+# ------------------------------------------------------------------------------- activity timezone
+# Typical share of daily short-video activity by LOCAL hour (0-23). A generic evening-peaked curve
+# (hypothesis); only its shape matters for the fit below.
+DIURNAL = [0.55, 0.40, 0.28, 0.20, 0.15, 0.14, 0.18, 0.28, 0.38, 0.45, 0.50, 0.55, 0.60, 0.62, 0.64, 0.66,
+           0.70, 0.76, 0.84, 0.92, 1.00, 1.00, 0.92, 0.75]
+# Winter UTC offsets for countries common in this audience (US weighted towards Eastern/Central).
+COUNTRY_OFFSET = {"US": -5.6, "CA": -5.5, "MX": -6, "BR": -3, "GB": 0, "IE": 0, "FR": 1, "DE": 1, "NL": 1, "ES": 1,
+                  "IT": 1, "DZ": 1, "MA": 1, "TN": 1, "NG": 1, "EG": 2, "ZA": 2, "TR": 3, "IQ": 3, "SA": 3, "KE": 3,
+                  "AE": 4, "PK": 5, "IN": 5.5, "BD": 6, "MM": 6.5, "TH": 7, "VN": 7, "ID": 7, "PH": 8, "MN": 8, "MY": 8,
+                  "CN": 8, "JP": 9, "KR": 9, "AU": 10}
+
+
+def _local_curve(offset: float) -> list[float]:
+    """Expected activity per UTC hour for a population at `offset` hours from UTC."""
+    out = []
+    for h in range(24):
+        x = (h + offset) % 24
+        lo, frac = int(x) % 24, x - int(x)
+        out.append(DIURNAL[lo] * (1 - frac) + DIURNAL[(lo + 1) % 24] * frac)
+    return out
+
+
+def _pearson(a: list[float], b: list[float]) -> float | None:
+    if len(a) != len(b) or len(a) < 3:
+        return None
+    ma, mb = statistics.mean(a), statistics.mean(b)
+    num = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    da = math.sqrt(sum((x - ma) ** 2 for x in a))
+    dbb = math.sqrt(sum((y - mb) ** 2 for y in b))
+    return round(num / (da * dbb), 3) if da and dbb else None
+
+
+def activity_timezone_fit(hourly: dict[int, float], countries: list[dict] | None) -> dict:
+    """Which clock are TikTok's `audience_activity` hours on? Build the activity curve we would
+    expect in UTC from the follower country mix, then test shifts. `reported = UTC + shift`.
+    shift 0 => UTC; shift -5 => US Eastern (account-local)."""
+    if len(hourly) < 20:
+        return {"basis": "UTC", "method": "default", "label": "hypothesis", "fits": {}}
+    expected = [0.0] * 24
+    known = 0.0
+    for c in countries or []:
+        code, share = str(c.get("key") or c.get("country") or "").upper(), float(c.get("pct") or c.get("percentage") or 0)
+        if share > 1:
+            share /= 100
+        off = COUNTRY_OFFSET.get(code)
+        if off is None or share <= 0:
+            continue
+        known += share
+        for h, v in enumerate(_local_curve(off)):
+            expected[h] += share * v
+    if known < 0.25:  # too little of the audience is located to say anything
+        return {"basis": "UTC", "method": "default", "label": "hypothesis", "located_share": round(known, 3), "fits": {}}
+    obs = [hourly.get(h, 0.0) for h in range(24)]
+    fits = {}
+    for shift in range(-12, 12):
+        # reported hour r corresponds to UTC hour r - shift
+        fits[shift] = _pearson(obs, [expected[(r - shift) % 24] for r in range(24)])
+    utc, et = fits.get(0) or -1, fits.get(-5) or -1
+    best = max(fits, key=lambda k: fits[k] if fits[k] is not None else -2)
+    basis = "UTC" if utc >= et else "America/New_York"
+    margin = abs(utc - et)
+    return {"basis": basis, "method": "country-mix fit", "label": "estimated",
+            "confidence": "medium" if margin >= 0.15 else "low", "fit_utc": utc, "fit_et": et,
+            "best_shift_hours": best, "best_fit": fits[best], "located_share": round(known, 3),
+            "note": ("Hours fit the follower country mix better as UTC" if basis == "UTC"
+                     else "Hours fit better as US Eastern (account-local)") + f" (r={max(utc, et):.2f} vs {min(utc, et):.2f})."}

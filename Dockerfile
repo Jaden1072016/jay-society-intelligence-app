@@ -8,6 +8,8 @@ RUN npx next build
 
 FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 STATIC_DIR=/app/web/out
+# FFmpeg for the studio (probe/analyze/render). Processing stays off until the owner turns it on.
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/backend
 COPY backend/pyproject.toml ./
 COPY backend/jsi ./jsi

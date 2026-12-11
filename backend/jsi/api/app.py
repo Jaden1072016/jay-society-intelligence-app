@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
-from .. import __version__, budget, intel, jobs, normalize_vidiq as NV, seed
+from .. import __version__, budget, intel, jobs, normalize_vidiq as NV, research, seed
 from ..config import get_settings
 from ..crypto import sha256_hex
 from ..db import get_db, session_scope
@@ -103,16 +103,16 @@ async def tiktok_start(owner: Owner = Depends(require_owner)):
 async def tiktok_callback(request: Request, owner: Owner = Depends(require_owner)):
     q = request.query_params
     if q.get("error"):
-        return RedirectResponse("/connections?tiktok=denied", status_code=303)
+        return RedirectResponse("/more?tiktok=denied", status_code=303)
     state, code = q.get("state", ""), q.get("code", "")
     if not state or not code or len(state) > 200 or len(code) > 2000:
-        return RedirectResponse("/connections?tiktok=invalid", status_code=303)
+        return RedirectResponse("/more?tiktok=invalid", status_code=303)
     try:
         await tiktok_oauth.complete(owner.session_id, state, code)
     except tiktok_oauth.OAuthError as e:
         log("oauth", "callback failed", reason=str(e)[:200])
-        return RedirectResponse("/connections?tiktok=failed", status_code=303)
-    return RedirectResponse("/connections?tiktok=connected", status_code=303)
+        return RedirectResponse("/more?tiktok=failed", status_code=303)
+    return RedirectResponse("/more?tiktok=connected", status_code=303)
 
 
 @app.post("/api/oauth/tiktok/disconnect")
@@ -329,7 +329,9 @@ def _creator(c: Creator, db: Session) -> dict:
         CompetitorVideoSnapshot.creator_handle == c.handle))
     return {"id": c.id, "handle": c.handle, "label": c.label, "role": c.role, "tier": c.tier,
             "categories": c.categories, "source": c.source, "verified": c.verified, "verified_at": _iso(c.verified_at),
-            "followers": c.followers, "active": c.active, "notes": c.notes,
+            "followers": c.followers, "active": c.active, "notes": c.notes, "handle_status": c.handle_status,
+            "handle_checked_at": _iso(c.handle_checked_at), "nickname": c.nickname, "tiktok_verified": c.tiktok_verified,
+            "last_swept_at": _iso(c.last_swept_at),
             "last_collected_at": _iso(c.last_collected_at), "videos_tracked": n}
 
 
@@ -337,7 +339,7 @@ def _creator(c: Creator, db: Session) -> dict:
 def creators(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
     return {"creators": [_creator(c, db) for c in intel.watchlist(db)],
             "breakouts": _jsonable(intel.creator_breakouts(db)[:30]),
-            "per_day": seed.get_setting(db, "watchlist_creators_per_day")}
+            "plan": research.credit_plan(db)}
 
 
 class CreatorIn(BaseModel):
@@ -376,6 +378,7 @@ def creator_patch(cid: int, body: CreatorPatch, owner: Owner = Depends(require_o
     data = body.model_dump(exclude_unset=True)
     if "handle" in data and data["handle"]:
         c.handle, c.verified, c.verified_at = _handle(data.pop("handle")), False, None
+        c.handle_status, c.handle_checked_at = "unverified", None
     for k, v in data.items():
         setattr(c, k, v)
     return _creator(c, db)
@@ -409,7 +412,10 @@ def creator_videos(cid: int, owner: Owner = Depends(require_owner), db: Session 
 
 
 # ------------------------------------------------------------------------------ settings
-EDITABLE = {"audience_profile", "categories", "posting_slots_et", "watchlist_creators_per_day", "feasibility"}
+EDITABLE = {"audience_profile", "categories", "posting_slots_et", "feasibility", "vidiq_plan", "activity_hours_tz",
+            "media_processing_enabled"}
+PLAN_LIMITS = {"reserve_share": (0.0, 0.8), "release_days": (0, 7), "sweep_every_days": (1, 30), "topic_every_days": (1, 30),
+               "verify_per_day": (0, 4), "topic_followers_max": (1000, 100_000_000), "topic_outlier_min": (1.0, 50.0)}
 
 
 @app.get("/api/settings")
@@ -423,8 +429,17 @@ def settings_put(key: str, value: Any = Body(...), owner: Owner = Depends(requir
         raise HTTPException(404, "Unknown setting")
     if len(json.dumps(value)) > 20000:
         raise HTTPException(413, "Too large")
-    if key == "watchlist_creators_per_day" and (not isinstance(value, int) or not 0 <= value <= 4):
-        raise HTTPException(422, "Use 0-4 creators per day (5 credits each)")
+    if key == "vidiq_plan":
+        if not isinstance(value, dict) or any(k not in PLAN_LIMITS for k in value):
+            raise HTTPException(422, "Unknown plan field")
+        for k, v in value.items():
+            lo, hi = PLAN_LIMITS[k]
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not lo <= v <= hi:
+                raise HTTPException(422, f"{k} must be between {lo} and {hi}")
+    if key == "media_processing_enabled" and not isinstance(value, bool):
+        raise HTTPException(422, "Use true or false")
+    if key == "activity_hours_tz" and value not in (None, "UTC", "America/New_York"):
+        raise HTTPException(422, "Use null (automatic), \"UTC\" or \"America/New_York\"")
     if key == "posting_slots_et" and (not isinstance(value, list) or not all(isinstance(s, str) and re.match(r"^\d{2}:\d{2}$", s) for s in value)):
         raise HTTPException(422, "Use a list like [\"16:00\", \"19:00\"]")
     row = db.get(Setting, key)
@@ -502,6 +517,11 @@ def _jsonable(o):
 
 
 # ------------------------------------------------------------------------------ static PWA
+from .extra import router as extra_router  # noqa: E402  (registered before the SPA catch-all)
+
+app.include_router(extra_router)
+
+
 def _static_dir() -> Path | None:
     s = get_settings().static_dir
     p = Path(s) if s else Path(__file__).resolve().parents[3] / "web" / "out"

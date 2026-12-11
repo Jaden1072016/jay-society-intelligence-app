@@ -32,6 +32,13 @@ class Settings:
     static_dir: str = ""
     environment: str = "development"
     secret_values: tuple[str, ...] = field(default_factory=tuple)
+    anthropic_api_key: str = ""
+    humanizer_model: str = "claude-haiku-5-5"
+    humanizer_monthly_calls: int = 300
+    storage_dir: str = ""
+    storage_persistent: bool = False
+    upload_max_mb: int = 500
+    upload_retention_days: int = 30
 
     @property
     def is_production(self) -> bool:
@@ -78,4 +85,12 @@ def get_settings() -> Settings:
         static_dir=e.get("STATIC_DIR", ""),
         environment=e.get("JSI_ENV", "production" if e.get("RAILWAY_ENVIRONMENT") else "development"),
         secret_values=secrets,
+        anthropic_api_key=e.get("ANTHROPIC_API_KEY", ""),
+        humanizer_model=e.get("HUMANIZER_MODEL", "claude-haiku-5-5"),
+        humanizer_monthly_calls=_int("HUMANIZER_MONTHLY_CALLS", 300),
+        # A Railway volume mounted at STORAGE_DIR keeps uploads across restarts; without one, files are temporary.
+        storage_dir=e.get("STORAGE_DIR") or e.get("RAILWAY_VOLUME_MOUNT_PATH") or "/tmp/jsi-media",
+        storage_persistent=bool(e.get("RAILWAY_VOLUME_MOUNT_PATH") or e.get("STORAGE_PERSISTENT")),
+        upload_max_mb=_int("UPLOAD_MAX_MB", 500),
+        upload_retention_days=_int("UPLOAD_RETENTION_DAYS", 30),
     )

@@ -17,6 +17,10 @@ class Fake:
     async def call(self, tool, args=None, **kw):
         self.calls.append((tool, args))
         r = self.responses[tool]
+        if callable(r) and not isinstance(r, type):
+            r = r(args or {})
+        if isinstance(r, str):
+            r = _wrap(r)
         if isinstance(r, Exception):
             raise r
         if isinstance(r, dict):
@@ -82,8 +86,8 @@ async def test_watchlist_verifies_handle_on_success():
     res = await jobs.vq_watchlist(p, 1)
     assert res["collected"][0]["videos"] == 2
     with session_scope() as db:
-        verified = db.scalars(select(Creator).where(Creator.verified.is_(True))).all()
-        assert len(verified) == 1
+        c = db.scalar(select(Creator).where(Creator.handle == res["collected"][0]["handle"]))
+        assert c.verified is True
 
 
 async def test_balance_recorded():

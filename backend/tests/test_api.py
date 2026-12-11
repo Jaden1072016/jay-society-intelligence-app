@@ -83,8 +83,13 @@ def test_handle_validation(client):
 def test_settings_validation(client):
     csrf = login(client)
     h = {"x-csrf-token": csrf}
-    assert client.put("/api/settings/watchlist_creators_per_day", json=50, headers=h).status_code == 422
-    assert client.put("/api/settings/watchlist_creators_per_day", json=1, headers=h).status_code == 200
+    assert client.put("/api/settings/watchlist_creators_per_day", json=1, headers=h).status_code == 404  # retired
+    assert client.put("/api/settings/vidiq_plan", json={"reserve_share": 2}, headers=h).status_code == 422
+    assert client.put("/api/settings/vidiq_plan", json={"hack": 1}, headers=h).status_code == 422
+    assert client.put("/api/settings/vidiq_plan", json={"reserve_share": 0.4}, headers=h).status_code == 200
+    assert client.put("/api/settings/activity_hours_tz", json="Mars/Base", headers=h).status_code == 422
+    assert client.put("/api/settings/activity_hours_tz", json="UTC", headers=h).status_code == 200
+    assert client.put("/api/settings/media_processing_enabled", json="yes", headers=h).status_code == 422
     assert client.put("/api/settings/secret_thing", json=1, headers=h).status_code == 404
 
 

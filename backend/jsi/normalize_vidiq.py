@@ -116,3 +116,140 @@ def follower_count(payload: Any) -> int | None:
                     return r
         return None
     return walk(payload)
+
+
+# --------------------------------------------------------------------------- markdown surfaces
+# vidIQ's TikTok tools answer in markdown (verified 2026-12-11), e.g.
+#   **@handle** — "caption"
+#      98.2M views (0.4x their median of 227.8M) · 57.5M followers · 25s · posted 2026-10-31
+#      https://www.tiktok.com/@handle/video/7702859717151870222
+#      **tiktok_concept**: ...
+import re as _re
+
+_ABBR = {"k": 1e3, "m": 1e6, "b": 1e9}
+_HEAD = _re.compile(r"^\*\*@([A-Za-z0-9._]+)\*\*\s*[—-]\s*\"?(.*?)\"?\s*$")
+_STATS = _re.compile(r"([\d.,]+[KMB]?)\s+views(?:\s*\(([\d.,]+)x their median of ([\d.,]+[KMB]?)\))?", _re.I)
+_FOLL = _re.compile(r"([\d.,]+[KMB]?)\s+followers", _re.I)
+_DUR = _re.compile(r"·\s*(\d+(?:\.\d+)?)s\b")
+_POSTED = _re.compile(r"posted\s+(\d{4}-\d{2}-\d{2})")
+_URL = _re.compile(r"https://(?:www\.)?tiktok\.com/@([A-Za-z0-9._]+)/video/(\d+)")
+_FIELD = _re.compile(r"^\s*\*\*([a-z0-9_]+)\*\*:\s*(.*)$")
+_SUB = _re.compile(r"^\s{4,}([a-z0-9_]+):\s*(.+)$")
+
+
+def abbr_num(s: Any) -> int | None:
+    if s is None:
+        return None
+    t = str(s).strip().replace(",", "")
+    m = _re.fullmatch(r"(\d+(?:\.\d+)?)([KMBkmb]?)", t)
+    if not m:
+        return None
+    return int(round(float(m.group(1)) * _ABBR.get(m.group(2).lower(), 1)))
+
+
+def _text_of(payload: Any) -> str:
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, dict):
+        return "\n".join(_text_of(v) for v in payload.values() if isinstance(v, (str, dict, list)))
+    if isinstance(payload, list):
+        return "\n".join(_text_of(v) for v in payload)
+    return ""
+
+
+def parse_outliers(text: str) -> list[dict]:
+    """Outlier-search markdown -> one dict per post. Unknown lines are ignored; analysis fields are
+    vidIQ's AI description of the video (label: AI-suggested), stats are measured by vidIQ."""
+    posts: list[dict] = []
+    cur: dict | None = None
+    section: str | None = None
+    platform = "tiktok"
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if s.startswith("## "):
+            platform = s[3:].strip().lower()
+            continue
+        m = _HEAD.match(s)
+        if m:
+            cur = {"handle": m.group(1).lower(), "caption": m.group(2)[:2000], "platform": platform, "analysis": {}}
+            posts.append(cur)
+            section = None
+            continue
+        if cur is None:
+            continue
+        sm = _STATS.search(s)
+        if sm and "views" in s and cur.get("views") is None:
+            cur["views"] = abbr_num(sm.group(1))
+            cur["outlier_score"] = float(sm.group(2).replace(",", "")) if sm.group(2) else None
+            cur["creator_median"] = abbr_num(sm.group(3)) if sm.group(3) else None
+            fm = _FOLL.search(s)
+            cur["followers"] = abbr_num(fm.group(1)) if fm else None
+            dm = _DUR.search(s)
+            cur["duration_s"] = float(dm.group(1)) if dm else None
+            pm = _POSTED.search(s)
+            cur["posted_at"] = (dt.datetime.fromisoformat(pm.group(1)).replace(tzinfo=dt.timezone.utc) if pm else None)
+            continue
+        um = _URL.search(s)
+        if um and not cur.get("url"):
+            cur["url"], cur["video_id"] = um.group(0), um.group(2)
+            continue
+        fm2 = _FIELD.match(line)
+        if fm2:
+            key, val = fm2.group(1), fm2.group(2).strip()
+            if key.endswith("_concept"):
+                key = "concept"
+            section = key
+            if val:
+                cur["analysis"][key] = val[:600]
+            else:
+                cur["analysis"].setdefault(key, {})
+            continue
+        sub = _SUB.match(line)
+        if sub and section and isinstance(cur["analysis"].get(section), dict):
+            cur["analysis"][section][sub.group(1)] = sub.group(2).strip()[:400]
+    return [p for p in posts if p.get("video_id")]
+
+
+_PROFILE_HEAD = _re.compile(r"^##\s*@([A-Za-z0-9._]+)(?:\s*[—-]\s*(.*))?$")
+
+
+def parse_profile(text: str) -> dict | None:
+    """Profile markdown -> {handle, nickname, followers, following, likes, videos, verified, bio_link}."""
+    out: dict[str, Any] = {}
+    for line in (text or "").splitlines():
+        s = line.strip()
+        m = _PROFILE_HEAD.match(s)
+        if m and "handle" not in out:
+            out["handle"], out["nickname"] = m.group(1).lower(), (m.group(2) or "").strip()[:120] or None
+            continue
+        if "followers" in s and "handle" in out and "followers" not in out:
+            for key, pat in (("followers", r"([\d.,]+[KMB]?)\s+followers"), ("following", r"([\d.,]+[KMB]?)\s+following"),
+                             ("likes", r"([\d.,]+[KMB]?)\s+likes"), ("videos", r"([\d.,]+[KMB]?)\s+videos")):
+                mm = _re.search(pat, s, _re.I)
+                out[key] = abbr_num(mm.group(1)) if mm else None
+        if s.lower() == "verified account":
+            out["verified"] = True
+        if s.lower().startswith("bio link:"):
+            out["bio_link"] = s.split(":", 1)[1].strip()[:300]
+    if "handle" not in out:
+        return None
+    out.setdefault("verified", False)
+    return out
+
+
+def not_found(text: str) -> bool:
+    return bool(_re.search(r"\b(not found|does not exist|doesn't exist|no (such )?(user|account|profile)|couldn't find|could not find)\b",
+                           text or "", _re.I))
+
+
+def profile_video_rows(payload: Any) -> list[dict]:
+    """profile_videos: JSON (handled by creator_videos) or markdown with per-video URLs."""
+    rows = creator_videos(payload)
+    if rows:
+        return rows
+    out = []
+    for p in parse_outliers(_text_of(payload)):
+        out.append({"video_id": p["video_id"], "views": p.get("views"), "likes": None, "comments": None, "shares": None,
+                    "saves": None, "duration_s": p.get("duration_s"), "caption": p.get("caption"), "url": p.get("url"),
+                    "posted_at": p.get("posted_at")})
+    return out

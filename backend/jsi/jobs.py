@@ -296,7 +296,7 @@ async def vq_balance(p: McpProvider) -> dict:
 
 
 async def vq_watchlist(p: McpProvider, per_day: int) -> dict:
-    """Rotates through active creators, oldest-collected first. 5 credits each; the budget guard
+    """On-demand only now (see jsi.research for the automatic credit plan). Rotates through active creators, oldest-collected first. 5 credits each; the budget guard
     refuses anything over the daily/monthly caps, which ends the step cleanly."""
     with session_scope() as db:
         creators = list(db.scalars(select(Creator).where(Creator.active.is_(True))
@@ -340,7 +340,6 @@ async def daily(trigger: str = "cron") -> dict:
         with session_scope() as db:
             seed.run(db)
             categories = seed.get_setting(db, "categories")
-            per_day = int(seed.get_setting(db, "watchlist_creators_per_day") or 0)
         run = Run("daily", trigger)
         tt = token_status()
         if tt.get("connected") and tt.get("status") != "needs_reconnect":
@@ -362,8 +361,8 @@ async def daily(trigger: str = "cron") -> dict:
             try:
                 async with adapters.vidiq(run.id) as p:
                     await run.step("vidiq_balance", lambda: vq_balance(p))
-                    if per_day > 0:
-                        await run.step("vidiq_watchlist", lambda: vq_watchlist(p, per_day))
+                    from . import research
+                    await run.step("vidiq_research", lambda: research.run_daily(p))
             except Exception as e:  # noqa: BLE001
                 run.failed += 1
                 run.summary["steps"]["vidiq_session"] = {"ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}"}
@@ -374,6 +373,27 @@ async def daily(trigger: str = "cron") -> dict:
             await run.step("radar", lambda: radar.build_async())
         except ImportError:
             pass
+
+        async def _studio_and_lab() -> dict:
+            from . import lab
+            from .studio import packages as P
+            with session_scope() as db:
+                due = P.dispatch_due(db)
+                matched = P.reconcile_published(db)
+                exps = lab.run_all(db)
+            return {"dispatched": len(due), "confirmed_published": len(matched), "experiments": exps}
+
+        await run.step("studio_lab", _studio_and_lab)
+
+        async def _health() -> dict:
+            from . import health
+            with session_scope() as db:
+                rep = health.report(db)
+            log("health", "data report", **{k: rep[k] for k in ("counts", "ranges", "null_rates", "account",
+                                                                 "activity_timezone", "checks", "ok")})
+            return {"ok_all": rep["ok"], "failed_checks": [c["check"] for c in rep["checks"] if not c["ok"]]}
+
+        await run.step("data_health", _health)
         return run.finish()
     finally:
         try:
@@ -391,7 +411,15 @@ async def cleanup(trigger: str = "cron") -> dict:
             raw = db.execute(delete(RawPayload).where(RawPayload.expires_at < t)).rowcount
             st = db.execute(delete(OAuthState).where(OAuthState.expires_at < t - dt.timedelta(days=1))).rowcount
             calls = db.execute(delete(ProviderCall).where(ProviderCall.started_at < t - dt.timedelta(days=400))).rowcount
-        return {"raw_payloads": raw, "oauth_states": st, "old_calls": calls}
+        from .models import MediaAsset
+        from .studio import storage
+        expired = 0
+        with session_scope() as db:
+            for a in db.scalars(select(MediaAsset).where(MediaAsset.expires_at < t, MediaAsset.status != "expired")):
+                storage.delete(a.storage_key)
+                a.status = "expired"
+                expired += 1
+        return {"raw_payloads": raw, "oauth_states": st, "old_calls": calls, "media_expired": expired}
 
     await run.step("retention", go)
     return run.finish()
@@ -405,6 +433,12 @@ def main(argv: list[str]) -> int:
         asyncio.run(cleanup("cron"))
     elif cmd == "cleanup":
         res = asyncio.run(cleanup("manual"))
+    elif cmd == "health":
+        from . import health
+        with session_scope() as db:
+            res = health.report(db)
+        log("health", "data report", **res)
+        res = {"status": "ok"}
     elif cmd == "radar":
         from . import radar
         res = asyncio.run(radar.build_async())

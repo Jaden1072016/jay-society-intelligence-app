@@ -7,6 +7,9 @@ os.environ["OWNER_PASSWORD"] = "correct horse battery staple"
 os.environ["VIDIQ_API_KEY"] = "vq_test_key_ABCDEFGHIJKLMNOP1234"
 os.environ["PUBLIC_BASE_URL"] = "https://jsi.example.test"
 os.environ.pop("STATIC_DIR", None)
+import tempfile  # noqa: E402
+os.environ["STORAGE_DIR"] = tempfile.mkdtemp(prefix="jsi-media-")
+os.environ.pop("ANTHROPIC_API_KEY", None)
 
 import pytest  # noqa: E402
 from sqlalchemy import text  # noqa: E402

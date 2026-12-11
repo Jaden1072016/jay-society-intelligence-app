@@ -394,6 +394,12 @@ class Creator(Base):
     notes: Mapped[str | None] = mapped_column(Text)
     last_collected_at: Mapped[dt.datetime | None] = mapped_column(TS)
     created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    # unverified|verified|not_found|corrected; `verified` stays True only for status verified
+    handle_status: Mapped[str] = mapped_column(String(16), default="unverified", server_default="unverified")
+    handle_checked_at: Mapped[dt.datetime | None] = mapped_column(TS)
+    nickname: Mapped[str | None] = mapped_column(String(120))
+    tiktok_verified: Mapped[bool | None] = mapped_column(Boolean)  # TikTok's blue check (measured, vidIQ profile)
+    last_swept_at: Mapped[dt.datetime | None] = mapped_column(TS)  # last outlier sweep that included them
 
 
 class CompetitorVideoSnapshot(Base):
@@ -447,3 +453,125 @@ class RadarIdea(Base):
     sound: Mapped[dict | None] = mapped_column(JSONB)
     post_time_et: Mapped[str | None] = mapped_column(String(8))
     status: Mapped[str] = mapped_column(String(12), default="new")  # new|saved|dismissed|used
+
+
+# ---------------------------------------------------------------- Phase 3: research
+class BreakoutPost(Base):
+    """A post that beat its creator's median (vidIQ outlier search). Stats measured by vidIQ;
+    `analysis` (concept, hook, format, effort, audio) is vidIQ's AI description: AI-suggested."""
+    __tablename__ = "breakout_posts"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    video_id: Mapped[str] = mapped_column(String(40), index=True)
+    query_key: Mapped[str] = mapped_column(String(60), index=True)  # category key | "watchlist" | "adhoc:<hash>"
+    source: Mapped[str] = mapped_column(String(16))  # topic|creator|adhoc
+    platform: Mapped[str] = mapped_column(String(16), default="tiktok")
+    handle: Mapped[str] = mapped_column(String(80), index=True)
+    url: Mapped[str | None] = mapped_column(Text)
+    caption: Mapped[str | None] = mapped_column(Text)
+    views: Mapped[int | None] = mapped_column(BigInteger)
+    outlier_score: Mapped[float | None] = mapped_column(Float)
+    creator_median: Mapped[int | None] = mapped_column(BigInteger)
+    followers: Mapped[int | None] = mapped_column(BigInteger)
+    duration_s: Mapped[float | None] = mapped_column(Float)
+    posted_at: Mapped[dt.datetime | None] = mapped_column(TS)
+    analysis: Mapped[dict | None] = mapped_column(JSONB)
+    categories: Mapped[list | None] = mapped_column(JSONB)
+    first_seen_at: Mapped[dt.datetime] = mapped_column(TS)
+    observed_at: Mapped[dt.datetime] = mapped_column(TS)
+    source_call_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("provider_calls.id", ondelete="SET NULL"))
+    __table_args__ = (UniqueConstraint("video_id", "query_key"),)
+
+
+class InspirationAnalysis(Base):
+    """On-demand breakdown of one short-form video the owner pasted (vidIQ watch, 10 credits)."""
+    __tablename__ = "inspiration_analyses"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    url: Mapped[str] = mapped_column(Text)
+    video_id: Mapped[str | None] = mapped_column(String(40), index=True)
+    handle: Mapped[str | None] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|ok|failed
+    text: Mapped[str | None] = mapped_column(Text)  # provider analysis (AI-suggested)
+    summary: Mapped[dict | None] = mapped_column(JSONB)  # our structured extraction + comparables
+    category: Mapped[str | None] = mapped_column(String(40))
+    error: Mapped[str | None] = mapped_column(String(300))
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    source_call_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("provider_calls.id", ondelete="SET NULL"))
+
+
+# ---------------------------------------------------------------- Phase 4-6: studio
+class MediaAsset(Base):
+    """An uploaded or rendered video. Bytes live in private storage (never public URLs)."""
+    __tablename__ = "media_assets"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(16), default="upload")  # upload|render
+    parent_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("media_assets.id", ondelete="SET NULL"))
+    filename: Mapped[str] = mapped_column(String(200))
+    content_type: Mapped[str] = mapped_column(String(80))
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    storage_key: Mapped[str] = mapped_column(String(200))
+    probe: Mapped[dict | None] = mapped_column(JSONB)  # duration, width, height, fps, audio
+    analysis: Mapped[dict | None] = mapped_column(JSONB)  # loudness/scene/silence timelines
+    status: Mapped[str] = mapped_column(String(16), default="stored")  # stored|analyzed|failed|expired
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    expires_at: Mapped[dt.datetime] = mapped_column(TS)  # uploads kept 30 days
+
+
+class ClipCandidate(Base):
+    __tablename__ = "clip_candidates"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    asset_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("media_assets.id", ondelete="CASCADE"), index=True)
+    start_s: Mapped[float] = mapped_column(Float)
+    end_s: Mapped[float] = mapped_column(Float)
+    score: Mapped[float] = mapped_column(Float)
+    components: Mapped[dict] = mapped_column(JSONB)  # spec weights, each labelled
+    reasons: Mapped[list | None] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(16), default="suggested")  # suggested|kept|rejected|rendered
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+
+
+class ContentPackage(Base):
+    """Everything needed to post one video. State machine in jsi.studio.TRANSITIONS; approval binds to
+    `package_hash` (video sha256 + caption + hashtags + sound + schedule + action) so any edit voids it."""
+    __tablename__ = "content_packages"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    title: Mapped[str] = mapped_column(String(200))
+    category: Mapped[str | None] = mapped_column(String(40))
+    idea_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("radar_ideas.id", ondelete="SET NULL"))
+    source_asset_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("media_assets.id", ondelete="SET NULL"))
+    render_asset_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("media_assets.id", ondelete="SET NULL"))
+    edit_spec: Mapped[dict | None] = mapped_column(JSONB)  # trim/crop/enhance choices
+    caption: Mapped[str | None] = mapped_column(Text)
+    caption_versions: Mapped[list | None] = mapped_column(JSONB)  # [{text, by: owner|humanizer|rules, at}]
+    hashtags: Mapped[list | None] = mapped_column(JSONB)
+    sound: Mapped[dict | None] = mapped_column(JSONB)
+    research: Mapped[dict | None] = mapped_column(JSONB)  # evidence snapshot used to build the package
+    scheduled_for: Mapped[dt.datetime | None] = mapped_column(TS)
+    action: Mapped[str] = mapped_column(String(24), default="manual")  # manual|draft_inbox|direct_post
+    state: Mapped[str] = mapped_column(String(24), default="uploaded", index=True)
+    package_hash: Mapped[str | None] = mapped_column(String(64))
+    approved_hash: Mapped[str | None] = mapped_column(String(64))
+    approved_at: Mapped[dt.datetime | None] = mapped_column(TS)
+    dispatch: Mapped[dict | None] = mapped_column(JSONB)  # provider responses (sanitized)
+    published_item_id: Mapped[str | None] = mapped_column(String(40))
+    history: Mapped[list] = mapped_column(JSONB, default=list)  # [{at, from, to, by, note}]
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    updated_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now(), onupdate=func.now())
+
+
+# ---------------------------------------------------------------- Phase 7: algorithm lab
+class Experiment(Base):
+    __tablename__ = "experiments"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    key: Mapped[str] = mapped_column(String(60), unique=True)
+    title: Mapped[str] = mapped_column(String(200))
+    hypothesis: Mapped[str] = mapped_column(Text)
+    variable: Mapped[str] = mapped_column(String(40))  # post_hour_et|duration|category|caption_length|hashtags
+    arms: Mapped[list] = mapped_column(JSONB)  # [{key,label,rule}]
+    metric: Mapped[str] = mapped_column(String(40), default="views_index")
+    min_per_arm: Mapped[int] = mapped_column(Integer, default=5)
+    status: Mapped[str] = mapped_column(String(16), default="running")  # draft|running|concluded|archived
+    result: Mapped[dict | None] = mapped_column(JSONB)
+    source: Mapped[str] = mapped_column(String(16), default="system")  # system|owner
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    updated_at: Mapped[dt.datetime | None] = mapped_column(TS)

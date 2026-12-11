@@ -21,7 +21,7 @@ from .models import (
 
 ET = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
-VERSION = "radar-1"
+VERSION = "radar-2"
 
 FEASIBILITY = {"gta": 0.9, "streaming": 0.9, "reactions": 0.9, "talking": 0.8, "rizz": 0.6, "interviews": 0.6,
                "dance": 0.5, "lifestyle": 0.6, "general": 0.6}
@@ -156,9 +156,60 @@ def build(db) -> dict:
             cands.append({"category": cat, "kind": "own_winner", "title": f"Part 2: {(top['caption'] or 'your best recent post')[:80]}",
                           "keyword": (top["caption"] or "")[:60], "components": components, "evidence": ev})
 
+    # 5. breakout formats from vidIQ topic research (real comparable videos, small/mid creators first)
+    from . import research
+    from .models import BreakoutPost
+    topic_posts = db.scalars(select(BreakoutPost).where(BreakoutPost.observed_at >= now - dt.timedelta(days=21),
+                                                        BreakoutPost.outlier_score >= 3)
+                             .order_by(BreakoutPost.outlier_score.desc()).limit(40)).all()
+    for bp in topic_posts:
+        d = research.breakout_dict(bp)
+        cat = bp.query_key if bp.query_key in categories else ((bp.categories or ["general"])[0])
+        own, own_label = intel.own_history_score(cat, perf)
+        small = d["followers"] is not None and d["followers"] <= 250_000
+        components = {
+            "trend_momentum": _comp(_recency(bp.posted_at, now), 0.25, "estimated" if bp.posted_at else "missing"),
+            "creator_breakout": _comp(min(1.0, (bp.outlier_score or 0) / 10), 0.25, "measured"),
+            "audience_relevance": _comp(0.85 if cat in categories else 0.5, 0.20, "estimated"),
+            "own_history": _comp(own, 0.15, own_label),
+            "competition": _comp(0.7 if small else 0.45 if d["followers"] else None, 0.10, "estimated"),
+            "feasibility": _comp(_effort(d["effort"], feas.get(cat, 0.6)), 0.05, "estimated" if d["effort"] else "hypothesis"),
+        }
+        ev = [{"text": f"@{d['handle']} ({_short(d['followers'])} followers) got {_short(d['views'])} views, "
+                       f"{d['outlier_score']:g}x their median", "label": "measured", "source": "vidIQ outlier search",
+               "ref": d["url"]}]
+        if d["concept"]:
+            ev.append({"text": f"What it is: {d['concept']}", "label": "AI-suggested", "source": "vidIQ video analysis"})
+        cands.append({"category": cat, "kind": "breakout_format",
+                      "title": f"{(d['template'] or d['concept'] or d['caption'] or 'Breakout format')[:90]}",
+                      "keyword": (d["template"] or d["caption"] or "")[:60], "components": components, "evidence": ev,
+                      "ref": d["url"], "comparables_seed": [d]})
+
+    # attach real comparable videos to every candidate; no comparable => lower confidence
+    for c in cands:
+        comps = c.pop("comparables_seed", None) or []
+        more = research.comparables_for(db, c["category"], f"{c['title']} {c['keyword']}", limit=4)
+        seen = {x["video_id"] for x in comps}
+        comps += [x for x in more if x["video_id"] not in seen]
+        c["comparables"] = comps[:4]
+        if c["comparables"] and c["components"]["creator_breakout"]["value"] is None:
+            best = max((x["outlier_score"] or 0) for x in c["comparables"])
+            c["components"]["creator_breakout"] = _comp(min(1.0, best / 10), 0.25, "measured")
+        for x in c["comparables"][:3]:
+            if x["url"] and not any(e.get("ref") == x["url"] for e in c["evidence"]):
+                c["evidence"].append({"text": f"Comparable: @{x['handle']} {_short(x['views'])} views "
+                                              f"({x['outlier_score']:g}x median)" + (f" - {x['concept'][:120]}" if x.get("concept") else ""),
+                                      "label": "measured", "source": "vidIQ outlier search", "ref": x["url"],
+                                      "kind": "comparable"})
+
     # score, diversify (max 2 per category), keep 5-10
     for c in cands:
         c["score"], c["confidence"] = _score(c["components"])
+        if not c["comparables"] and c["kind"] != "own_winner":
+            c["score"] = round(c["score"] * 0.85, 1)
+            c["confidence"] = "low"
+            c["evidence"].append({"text": "No comparable breakout video found yet for this idea, so it is untested.",
+                                  "label": "hypothesis", "source": "JSI"})
     cands.sort(key=lambda c: -c["score"])
     picked, per_cat = [], Counter()
     for c in cands:
@@ -175,6 +226,7 @@ def build(db) -> dict:
     inputs = {
         "own_videos": len(videos), "account_days": db.scalar(select(func.count()).select_from(AccountDaily)),
         "keywords_scored": len(kw_scores), "sounds": len(sounds), "creator_breakouts": len(breakouts),
+        "breakout_posts": len(topic_posts),
         "last_search": _iso(db.scalar(select(func.max(SearchSnapshot.observed_at)))),
         "last_sounds": _iso(db.scalar(select(func.max(SoundSnapshot.observed_at)))),
         "last_hashtags": _iso(db.scalar(select(func.max(HashtagSnapshot.observed_at)))),
@@ -192,8 +244,9 @@ def build(db) -> dict:
         action = _action(c, label)
         db.add(RadarIdea(
             run_id=run.id, rank=i + 1, category=cat, kind=c["kind"], title=c["title"][:300], action=action,
-            hook=HOOKS.get(cat, HOOKS["general"]).format(kw=c["keyword"][:60]),
-            score=c["score"], confidence=c["confidence"], components=c["components"], evidence=_jsonable(c["evidence"]),
+            hook=_hook(c, cat),
+            score=c["score"], confidence=c["confidence"], components=c["components"],
+            evidence=_jsonable(c["evidence"] + ([{"kind": "comparables", "items": c["comparables"]}] if c["comparables"] else [])),
             hashtags=intel.hashtag_set(db, cat, seeds + [c["keyword"].replace(" ", "")]),
             keywords=[k["keyword"] for k in kw_scores if k["category"] == cat][:5] or None,
             sound=c.get("sound"), post_time_et=intel.suggested_slot(timing, i),
@@ -201,7 +254,44 @@ def build(db) -> dict:
     return {"run_id": run.id, "ideas": len(picked), "candidates": len(cands), "date_et": date_et.isoformat()}
 
 
+def _recency(posted, now) -> float | None:
+    if not posted:
+        return None
+    days = (now - posted).total_seconds() / 86400
+    return round(max(0.1, min(1.0, 1 - days / 30)), 3)
+
+
+def _effort(effort: str | None, default: float) -> float:
+    e = (effort or "").lower()
+    return 0.95 if "hour" in e else 0.75 if "day" in e else 0.4 if "week" in e else default
+
+
+def _short(n) -> str:
+    if n is None:
+        return "?"
+    for d, suf in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= d:
+            return f"{n / d:.1f}".rstrip("0").rstrip(".") + suf
+    return str(n)
+
+
+def _hook(c: dict, cat: str) -> str:
+    """Prefer the opening of a real comparable video (vidIQ's description, AI-suggested); fall back to a
+    category template (hypothesis)."""
+    for x in c.get("comparables") or []:
+        if x.get("hook_visual"):
+            parts = [f"Like @{x['handle']}'s {x['outlier_score']:g}x breakout: {x['hook_visual']}"]
+            if x.get("hook_text"):
+                parts.append(f"On-screen text style: {x['hook_text']}")
+            return " ".join(parts)[:600]
+    return "Template: " + HOOKS.get(cat, HOOKS["general"]).format(kw=c["keyword"][:60])
+
+
 def _action(c: dict, label: str) -> str:
+    if c["kind"] == "breakout_format":
+        x = (c.get("comparables") or [{}])[0]
+        return (f"Make your own version of this {label.lower()} format: same structure"
+                + (f" ({x.get('template')})" if x.get("template") else "") + ", your content and voice.")
     if c["kind"] == "sound":
         return f"Film a short {label.lower()} clip to \"{c['sound']['name']}\" while it's climbing."
     if c["kind"] == "creator_format":
