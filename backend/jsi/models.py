@@ -453,6 +453,9 @@ class RadarIdea(Base):
     sound: Mapped[dict | None] = mapped_column(JSONB)
     post_time_et: Mapped[str | None] = mapped_column(String(8))
     status: Mapped[str] = mapped_column(String(12), default="new")  # new|saved|dismissed|used
+    # radar-3: researched (backed by real breakout videos) | speculative (fits the brand, not yet backed)
+    evidence_level: Mapped[str | None] = mapped_column(String(16))
+    details: Mapped[dict | None] = mapped_column(JSONB)  # concept, why_fit, opportunity, instructions, duration, caption...
 
 
 # ---------------------------------------------------------------- Phase 3: research

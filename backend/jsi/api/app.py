@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
-from .. import __version__, budget, intel, jobs, normalize_vidiq as NV, research, seed
+from .. import __version__, budget, intel, jobs, normalize_vidiq as NV, research, seed, validate
 from ..config import get_settings
 from ..crypto import sha256_hex
 from ..db import get_db, session_scope
@@ -184,7 +184,8 @@ def _idea(i: RadarIdea) -> dict:
     return {"id": i.id, "rank": i.rank, "category": i.category, "kind": i.kind, "title": i.title, "action": i.action,
             "hook": i.hook, "score": i.score, "confidence": i.confidence, "components": i.components,
             "evidence": i.evidence, "hashtags": i.hashtags, "keywords": i.keywords, "sound": i.sound,
-            "post_time_et": i.post_time_et, "status": i.status}
+            "post_time_et": i.post_time_et, "status": i.status,
+            "evidence_level": i.evidence_level, "details": i.details}
 
 
 @app.get("/api/today")
@@ -193,7 +194,7 @@ def today(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
     snap = db.scalars(select(AccountSnapshot).order_by(desc(AccountSnapshot.observed_at)).limit(1)).first()
     days = db.scalars(select(AccountDaily).order_by(desc(AccountDaily.date)).limit(14)).all()
     last_job = db.scalars(select(JobRun).where(JobRun.job == "daily").order_by(desc(JobRun.started_at)).limit(1)).first()
-    categories = seed.get_setting(db, "categories") or {}
+    categories = seed.categories(db)
     out: dict[str, Any] = {
         "run": None, "ideas": [], "timing": None,
         "account": None if snap is None else {
@@ -284,7 +285,7 @@ def keywords(owner: Owner = Depends(require_owner), db: Session = Depends(get_db
 
 @app.get("/api/hashtags")
 def hashtags(category: str | None = None, owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
-    cats = seed.get_setting(db, "categories") or {}
+    cats = seed.categories(db)
     if category:
         if category not in cats:
             raise HTTPException(404, "Unknown category")
@@ -414,13 +415,15 @@ def creator_videos(cid: int, owner: Owner = Depends(require_owner), db: Session 
 # ------------------------------------------------------------------------------ settings
 EDITABLE = {"audience_profile", "categories", "posting_slots_et", "feasibility", "vidiq_plan", "activity_hours_tz",
             "media_processing_enabled"}
-PLAN_LIMITS = {"reserve_share": (0.0, 0.8), "release_days": (0, 7), "sweep_every_days": (1, 30), "topic_every_days": (1, 30),
-               "verify_per_day": (0, 4), "topic_followers_max": (1000, 100_000_000), "topic_outlier_min": (1.0, 50.0)}
 
 
 @app.get("/api/settings")
 def settings_all(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
-    return {k: seed.get_setting(db, k) for k in sorted(EDITABLE)}
+    out = {k: seed.get_setting(db, k) for k in sorted(EDITABLE)}
+    out["vidiq_plan"] = {k: v for k, v in research._settings(db).items() if k in validate.PLAN_LIMITS}
+    out["audience_profile"] = seed.profile(db)
+    out["categories"] = {"_version": seed.CATEGORIES_VERSION, **seed.categories(db, include_disabled=True)}
+    return out
 
 
 @app.put("/api/settings/{key}")
@@ -429,13 +432,11 @@ def settings_put(key: str, value: Any = Body(...), owner: Owner = Depends(requir
         raise HTTPException(404, "Unknown setting")
     if len(json.dumps(value)) > 20000:
         raise HTTPException(413, "Too large")
-    if key == "vidiq_plan":
-        if not isinstance(value, dict) or any(k not in PLAN_LIMITS for k in value):
-            raise HTTPException(422, "Unknown plan field")
-        for k, v in value.items():
-            lo, hi = PLAN_LIMITS[k]
-            if not isinstance(v, (int, float)) or isinstance(v, bool) or not lo <= v <= hi:
-                raise HTTPException(422, f"{k} must be between {lo} and {hi}")
+    if key in validate.CHECKS:
+        try:
+            value = validate.CHECKS[key](value)
+        except validate.Invalid as e:
+            raise HTTPException(422, str(e))
     if key == "media_processing_enabled" and not isinstance(value, bool):
         raise HTTPException(422, "Use true or false")
     if key == "activity_hours_tz" and value not in (None, "UTC", "America/New_York"):

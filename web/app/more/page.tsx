@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import Shell from "@/components/Shell";
 import { Card, ErrorNote, Loading } from "@/components/ui";
 import { api, fmtNum, fmtWhen, setCsrf } from "@/lib/api";
+import AudienceEditor from "@/components/AudienceEditor";
 
 const ROADMAP = [
   { name: "Daily Content Radar, keywords, hashtags, sounds, timing, watchlist", phase: 2, status: "live" },
@@ -199,6 +200,11 @@ export default function More() {
             )}
           </Card>
 
+          {settings?.audience_profile && settings?.categories && (
+            <AudienceEditor profile={settings.audience_profile} categories={settings.categories}
+              onSaved={() => { setMsg("Saved. The next daily run uses the new profile."); load(); }} />
+          )}
+
           {settings && <SettingsCard settings={settings} onSaved={() => { setMsg("Saved."); load(); }} />}
 
           <ImportCard onDone={(n) => setMsg(`Imported ${n} videos.`)} />
@@ -247,7 +253,8 @@ export default function More() {
 
 function SettingsCard({ settings, onSaved }: { settings: any; onSaved: () => void }) {
   const plan = settings.vidiq_plan || {};
-  const [reserve, setReserve] = useState<number>(Math.round((plan.reserve_share ?? 0.3) * 100));
+  const [reserve, setReserve] = useState<number>(plan.reserve_credits ?? 20);
+  const [topicDays, setTopicDays] = useState<number>(plan.topic_every_days ?? 7);
   const [tz, setTz] = useState<string>(settings.activity_hours_tz || "");
   const [slots, setSlots] = useState<string>((settings.posting_slots_et || []).join(", "));
   const [err, setErr] = useState<unknown>(null);
@@ -256,7 +263,11 @@ function SettingsCard({ settings, onSaved }: { settings: any; onSaved: () => voi
       <h3>Settings</h3>
       <label className="small">vidIQ credits held back for on-demand tools (analyze, search, checks)</label>
       <select className="select" value={reserve} onChange={(e) => setReserve(Number(e.target.value))}>
-        {[10, 20, 30, 40, 50].map((n) => <option key={n} value={n}>{n}% of your plan</option>)}
+        {[0, 10, 20, 30, 40].map((n) => <option key={n} value={n}>{n} credits</option>)}
+      </select>
+      <label className="small">Re-research each category at most every</label>
+      <select className="select" value={topicDays} onChange={(e) => setTopicDays(Number(e.target.value))}>
+        {[3, 5, 7, 10, 14].map((n) => <option key={n} value={n}>{n} days</option>)}
       </select>
       <label className="small">Follower-activity hours are in</label>
       <select className="select" value={tz} onChange={(e) => setTz(e.target.value)}>
@@ -270,7 +281,7 @@ function SettingsCard({ settings, onSaved }: { settings: any; onSaved: () => voi
       <button className="btn" onClick={async () => {
         setErr(null);
         try {
-          await api("/api/settings/vidiq_plan", { method: "PUT", body: { ...plan, reserve_share: reserve / 100 } });
+          await api("/api/settings/vidiq_plan", { method: "PUT", body: { ...Object.fromEntries(Object.entries(plan).filter(([k]) => k !== "reserve_share")), reserve_credits: reserve, topic_every_days: topicDays } });
           await api("/api/settings/activity_hours_tz", { method: "PUT", body: tz || null });
           await api("/api/settings/posting_slots_et", { method: "PUT", body: slots.split(",").map((s) => s.trim()).filter(Boolean) });
           onSaved();

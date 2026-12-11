@@ -171,7 +171,7 @@ def next_slot(hhmm: str | None, after: dt.datetime | None = None) -> dt.datetime
 
 def draft_from_research(db, category: str | None, idea: RadarIdea | None = None) -> dict:
     """Research-backed defaults for a new package: caption draft, hashtags, sound, time, evidence."""
-    cats = seed.get_setting(db, "categories") or {}
+    cats = seed.categories(db)
     cat = (idea.category if idea else None) or category or "general"
     seeds = (cats.get(cat) or {}).get("seeds", [])
     kws = [k for k in intel.keyword_scores(db) if k["category"] == cat][:5]

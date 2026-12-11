@@ -25,7 +25,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from . import budget, intel, normalize_vidiq as NV, seed
+from . import budget, fit, intel, normalize_vidiq as NV, seed
 from .db import session_scope
 from .logging_setup import log
 from .models import BreakoutPost, CompetitorVideoSnapshot, Creator, InspirationAnalysis, Setting
@@ -36,14 +36,18 @@ CALL = 5  # credits per outlier search / profile call
 WATCH_COST = 10
 
 PLAN_DEFAULTS = {
-    "reserve_share": 0.30,      # of the plan's renewable size, kept for on-demand tools
+    "reserve_credits": 20,      # renewable credits kept for on-demand tools (inspiration analyzer, ad-hoc search)
     "release_days": 2,          # release the reserve this many days before reset
-    "sweep_every_days": 7,
-    "topic_every_days": 3,
-    "verify_per_day": 4,
-    "topic_followers_max": 1_000_000,
-    "topic_outlier_min": 2.0,
+    "topic_every_days": 7,      # re-research a category at most this often
+    "bootstrap_credits": 30,    # one-time allowance while categories have never been researched
+    "sweep_every_days": 14,     # watchlist (big creators) sweep
+    "verify_per_day": 1,        # per-handle profile look-ups, after research
+    "topic_results": 20,        # results per research call (same price as 5)
+    "topic_outlier_min": 3.0,
+    "contrast_per_week": 1,     # breakout-vs-ordinary comparisons (5 credits each)
 }
+# Follower ceilings rotated per category so each tier gets researched: <100K, <25K, <5K.
+TIERS = [100_000, 25_000, 5_000]
 
 
 def now() -> dt.datetime:
@@ -100,7 +104,7 @@ def credit_plan(db, at: dt.datetime | None = None) -> dict:
     else:
         nxt = (at.replace(day=1) + dt.timedelta(days=32)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         days_left = max(1, math.ceil((nxt - at).total_seconds() / 86400))
-    reserve = round(cfg["reserve_share"] * plan_size)
+    reserve = int(cfg.get("reserve_credits", 20))
     released = days_left <= cfg["release_days"]
     if released:
         reserve = 0
@@ -112,13 +116,18 @@ def credit_plan(db, at: dt.datetime | None = None) -> dict:
     day_left = max(0, b["daily_cap"] - b["used_today"])
     pool = min(pool, max(0, month_left - (0 if released else min(reserve, month_left // 3))))
     pace = pool / days_left
-    today_auto = _floor5(min(pace, day_left))
-    verify_budget = _floor5(min(pool, day_left, cfg["verify_per_day"] * CALL + CALL))
+    researched = set((_state(db).get("topics") or {}).keys())
+    unresearched = [k for k in seed.categories(db) if k not in researched]
+    bootstrap = bool(unresearched)
+    target = max(pace, min(float(cfg.get("bootstrap_credits", 30)), CALL * len(unresearched))) if bootstrap else pace
+    today_auto = _floor5(min(pool, day_left, target))
+    verify_budget = 0  # handle checks now come out of today's allowance, after category research
     on_demand = max(0, min(day_left, month_left, int(renewable or 0) + int(addon)))
     return {
         "renewable": renewable, "addon": addon, "plan_size": plan_size, "resets_at": reset.isoformat() if reset else None,
         "days_left": days_left, "reserve": reserve, "reserve_released": released, "auto_pool": pool,
         "pace_per_day": round(pace, 1), "today_auto": today_auto, "verify_budget": verify_budget,
+        "bootstrap": bootstrap, "unresearched_categories": unresearched,
         "on_demand_available": on_demand, "caps": {"monthly": b["monthly_cap"], "daily": b["daily_cap"],
                                                    "used_month": b["used_this_month"], "used_today": b["used_today"]},
         "enabled": b["enabled"],
@@ -126,6 +135,8 @@ def credit_plan(db, at: dt.datetime | None = None) -> dict:
             "Add-on credits are never spent automatically.",
             f"{reserve} renewable credits are held for on-demand tools" + (" (released: cycle ends soon)" if released else "."),
             "Daily spend is paced over the days left in the vidIQ cycle and recomputed from the live balance.",
+            "Priority: research your categories (small-creator breakouts) first, then the watchlist, then handle checks.",
+            "Categories never researched get a one-time catch-up allowance.",
         ],
     }
 
@@ -139,10 +150,11 @@ def _tier(f: int | None) -> str | None:
 
 def store_breakouts(db, posts: list[dict], query_key: str, source: str, call_id: int | None, at: dt.datetime) -> int:
     n = 0
+    cat_cfg = seed.categories(db, include_disabled=True)
     for p in posts:
         if p.get("platform", "tiktok") != "tiktok":
             continue
-        cats = intel.categorize(" ".join(filter(None, [p.get("caption"), (p.get("analysis") or {}).get("concept")])))
+        cats = [m[0] for m in fit.match_categories(fit.post_text(p), cat_cfg)]
         row = db.scalar(select(BreakoutPost).where(BreakoutPost.video_id == p["video_id"], BreakoutPost.query_key == query_key))
         vals = dict(handle=p["handle"], url=p.get("url"), caption=p.get("caption"), views=p.get("views"),
                     outlier_score=p.get("outlier_score"), creator_median=p.get("creator_median"), followers=p.get("followers"),
@@ -153,9 +165,12 @@ def store_breakouts(db, posts: list[dict], query_key: str, source: str, call_id:
                                 first_seen_at=at, **vals))
             n += 1
         else:
+            keep = (row.analysis or {}).get("contrast")
             for k, v in vals.items():
                 if v is not None:
                     setattr(row, k, v)
+            if keep and isinstance(row.analysis, dict):
+                row.analysis = {**row.analysis, "contrast": keep}
         # keep the creator-video history too (views over time, used for medians)
         if not db.scalar(select(CompetitorVideoSnapshot.id).where(CompetitorVideoSnapshot.video_id == p["video_id"],
                                                                   CompetitorVideoSnapshot.observed_at == at)):
@@ -221,28 +236,34 @@ async def verify_handle(p: McpProvider, handle: str, at: dt.datetime | None = No
 
 
 def topic_query(cat: str, meta: dict, profile: dict) -> tuple[str, str]:
-    seeds = ", ".join(meta.get("seeds", [])[:4])
-    q = f"{meta.get('label', cat)} short-form videos ({seeds})"[:480]
-    interests = ", ".join(profile.get("interests", []))
-    ages = profile.get("age_range") or [18, 29]
-    aq = (f"Culture/Region: United States/Western internet culture; Global: true; "
-          f"Demographics: Gen Z and young millennials {ages[0]}-{ages[1]}, mostly male, into {interests};")[:490]
+    """Targeted, unambiguous query for one category + that category's own audience (not one audience for all)."""
+    q = (meta.get("research_query") or f"{meta.get('label', cat)} short-form videos ({', '.join(meta.get('seeds', [])[:4])})")[:480]
+    aud = meta.get("audience") or {}
+    ages = aud.get("ages") or profile.get("age_range") or [18, 29]
+    gender = aud.get("gender", "mixed")
+    interests = ", ".join(aud.get("interests") or profile.get("interests", [])[:4])
+    region = "United States/American" if profile.get("country", "US") == "US" else profile.get("country")
+    aq = (f"Culture/Region: {region}; Global: false; "
+          f"Demographics: Gen Z and young millennials {ages[0]}-{ages[1]}, {gender} audience, into {interests};")[:490]
     return q, aq
 
 
 async def topic_research(p: McpProvider, cat: str, at: dt.datetime | None = None, *, query_key: str | None = None,
-                         query: str | None = None, cfg: dict | None = None) -> dict:
+                         query: str | None = None, cfg: dict | None = None, followers_max: int | None = None) -> dict:
     at = at or now()
     with session_scope() as db:
-        cats = seed.get_setting(db, "categories") or {}
-        profile = seed.get_setting(db, "audience_profile") or {}
+        cats = seed.categories(db, include_disabled=True)
+        profile = seed.profile(db)
         cfg = cfg or _settings(db)
+        st = _state(db)
     q, aq = topic_query(cat, cats.get(cat, {"label": cat, "seeds": []}), profile)
     if query:
         q = query[:480]
-    args = {"query": q, "audienceQuery": aq, "platforms": ["tiktok"], "resultsPerPlatform": 10,
-            "followersMax": int(cfg["topic_followers_max"]), "outlierScoreMin": float(cfg["topic_outlier_min"]),
-            "embeddingType": "concept"}
+    tier_i = int((st.get("tiers") or {}).get(cat, 0)) % len(TIERS)
+    fmax = int(followers_max or TIERS[tier_i])
+    args = {"query": q, "audienceQuery": aq, "platforms": ["tiktok"], "resultsPerPlatform": int(cfg.get("topic_results", 20)),
+            "followersMax": fmax, "outlierScoreMin": float(cfg["topic_outlier_min"]), "embeddingType": "concept",
+            "descriptionLanguage": ["en"]}
     o = await p.call("vidiq_instagram_tiktok_outlier_search", args)
     posts = NV.parse_outliers(_out_text(o)) if o.result.ok else []
     with session_scope() as db:
@@ -250,8 +271,10 @@ async def topic_research(p: McpProvider, cat: str, at: dt.datetime | None = None
         if not query:
             st = _state(db)
             st.setdefault("topics", {})[cat] = at.isoformat()
+            st.setdefault("tiers", {})[cat] = tier_i + 1
             _save_state(db, st)
-    return {"category": cat, "posts": len(posts), "new": new, "status": o.result.status}
+    log("research", "topic", category=cat, followers_max=fmax, posts=len(posts), new=new, status=o.result.status)
+    return {"category": cat, "followers_max": fmax, "posts": len(posts), "new": new, "status": o.result.status}
 
 
 async def run_daily(p: McpProvider) -> dict:
@@ -260,7 +283,8 @@ async def run_daily(p: McpProvider) -> dict:
     with session_scope() as db:
         plan = credit_plan(db, at)
         cfg = _settings(db)
-        cats = list((seed.get_setting(db, "categories") or {}).keys())
+        cats_cfg = seed.categories(db)
+        cats = list(cats_cfg.keys())
         st = _state(db)
         unverified = [c.handle for c in db.scalars(select(Creator).where(Creator.active.is_(True),
                                                                          Creator.handle_status == "unverified"))]
@@ -277,27 +301,11 @@ async def run_daily(p: McpProvider) -> dict:
         return {"plan": {k: plan[k] for k in ("today_auto", "verify_budget", "days_left", "auto_pool", "reserve")},
                 "done": [], "note": "vidIQ paid calls are disabled in settings"}
     try:
-        # 1. handle verification (may use the verification budget, which is above the daily pace)
-        vb = plan["verify_budget"]
-        if unswept_unverified and vb - spent >= CALL:
-            r = await sweep(p, unswept_unverified[:10], at)
-            spent += CALL
-            done.append({"task": "verify_sweep", **r})
-            unverified = [h for h in unverified if h not in r["confirmed"]]
-        for h in unverified[: cfg["verify_per_day"]]:
-            if vb - spent < CALL:
-                break
-            done.append({"task": "verify_profile", **(await verify_handle(p, h, at))})
-            spent += CALL
-        # 2-3. paced research
-        allowance = max(0, plan["today_auto"] - spent)
-        if due_sweep and allowance >= CALL:
-            r = await sweep(p, due_sweep[:10], at)
-            allowance -= CALL
-            spent += CALL
-            done.append({"task": "watchlist_sweep", **{k: v for k, v in r.items() if k != "confirmed"}})
+        allowance = plan["today_auto"]
+        prio = {k: (int(cats_cfg[k].get("priority", 2))) for k in cats}
         topics = st.get("topics", {})
-        order = sorted(cats, key=lambda c: topics.get(c, ""))
+        # 1. category research: never-researched first (by owner priority), then the stalest
+        order = sorted(cats, key=lambda c: (c in topics, prio[c], topics.get(c, "")))
         for c in order:
             if allowance < CALL:
                 break
@@ -307,12 +315,122 @@ async def run_daily(p: McpProvider) -> dict:
             done.append({"task": "topic", **(await topic_research(p, c, at, cfg=cfg))})
             allowance -= CALL
             spent += CALL
+        # 2. breakout vs ordinary posts for the strongest small-creator breakout (weekly)
+        if allowance >= CALL and _contrasts_this_week(st, at) < int(cfg.get("contrast_per_week", 1)):
+            target = _contrast_target(at)
+            if target:
+                done.append({"task": "contrast", **(await contrast(p, target, at))})
+                allowance -= CALL
+                spent += CALL
+        # 3. watchlist sweep (one call covers 10 creators)
+        if due_sweep and allowance >= CALL:
+            r = await sweep(p, due_sweep[:10], at)
+            allowance -= CALL
+            spent += CALL
+            done.append({"task": "watchlist_sweep", **{k: v for k, v in r.items() if k != "confirmed"}})
+        # 4. handle checks with whatever is left
+        if unswept_unverified and allowance >= CALL:
+            r = await sweep(p, unswept_unverified[:10], at)
+            allowance -= CALL
+            spent += CALL
+            done.append({"task": "verify_sweep", **r})
+            unverified = [h for h in unverified if h not in r["confirmed"]]
+        for h in unverified[: cfg["verify_per_day"]]:
+            if allowance < CALL:
+                break
+            done.append({"task": "verify_profile", **(await verify_handle(p, h, at))})
+            allowance -= CALL
+            spent += CALL
     except ToolRefused as e:
         done.append({"task": "stopped", "reason": str(e)[:200]})
     log("research", "done", spent_estimate=spent, tasks=[d.get("task") for d in done],
         unverified=len(unverified), due_sweep=len(due_sweep))
     return {"plan": {k: plan[k] for k in ("today_auto", "verify_budget", "days_left", "auto_pool", "reserve")},
             "done": done, "spent_estimate": spent}
+
+
+# ------------------------------------------------------------------------------- breakout vs ordinary
+def _contrasts_this_week(st: dict, at: dt.datetime) -> int:
+    return sum(1 for t in st.get("contrasts", []) if (_iso_dt(t) or at) > at - dt.timedelta(days=7))
+
+
+def _contrast_target(at: dt.datetime) -> int | None:
+    """Strongest recent small-creator breakout that fits the brand and has not been compared yet."""
+    with session_scope() as db:
+        cats, prof = seed.categories(db), seed.profile(db)
+        rows = db.scalars(select(BreakoutPost).where(
+            BreakoutPost.source == "topic", BreakoutPost.outlier_score >= 5, BreakoutPost.followers <= 100_000,
+            BreakoutPost.observed_at >= at - dt.timedelta(days=14)).order_by(BreakoutPost.outlier_score.desc()).limit(40)).all()
+        for r in rows:
+            if (r.analysis or {}).get("contrast"):
+                continue
+            if fit.assess_post(breakout_dict_raw(r), cats, prof, prefer=r.query_key)["eligible"]:
+                return r.id
+    return None
+
+
+def breakout_dict_raw(r: BreakoutPost) -> dict:
+    return {"handle": r.handle, "caption": r.caption, "analysis": r.analysis or {}, "followers": r.followers}
+
+
+def _caption_feats(c: str | None) -> dict:
+    c = c or ""
+    words = re.sub(r"[#@]\S+", " ", c).split()
+    return {"words": len(words), "hashtags": len(re.findall(r"#\w+", c)), "question": "?" in c,
+            "emoji": bool(re.search(r"[\U0001F300-\U0001FAFF]", c))}
+
+
+def contrast_stats(breakout: dict, videos: list[dict]) -> dict:
+    """How one breakout differs from the same creator's ordinary posts (measured from vidIQ's video list)."""
+    others = [v for v in videos if v.get("video_id") != breakout.get("video_id") and v.get("views") is not None]
+    if len(others) < 3:
+        return {"available": False, "reason": f"only {len(others)} other recent posts"}
+    import statistics as stx
+    med = stx.median(v["views"] for v in others)
+    ordinary = [v for v in others if v["views"] <= med * 1.5]
+    durs = [v["duration_s"] for v in ordinary if v.get("duration_s")]
+    feats = [_caption_feats(v.get("caption")) for v in ordinary]
+    b = _caption_feats(breakout.get("caption"))
+    out = {
+        "available": True, "ordinary_n": len(ordinary), "ordinary_median_views": int(med),
+        "breakout_views": breakout.get("views"), "breakout_duration_s": breakout.get("duration_s"),
+        "ordinary_median_duration_s": round(stx.median(durs), 1) if durs else None,
+        "breakout_caption_words": b["words"], "ordinary_caption_words": round(stx.median(f["words"] for f in feats), 1) if feats else None,
+        "breakout_hashtags": b["hashtags"], "ordinary_hashtags": round(stx.median(f["hashtags"] for f in feats), 1) if feats else None,
+    }
+    notes = []
+    if out["breakout_duration_s"] and out["ordinary_median_duration_s"]:
+        r = out["breakout_duration_s"] / out["ordinary_median_duration_s"]
+        if r <= 0.7:
+            notes.append(f"shorter than usual ({out['breakout_duration_s']:g}s vs {out['ordinary_median_duration_s']:g}s typical)")
+        elif r >= 1.4:
+            notes.append(f"longer than usual ({out['breakout_duration_s']:g}s vs {out['ordinary_median_duration_s']:g}s typical)")
+        else:
+            notes.append(f"similar length to their usual posts (~{out['ordinary_median_duration_s']:g}s)")
+    if out["ordinary_caption_words"] is not None and b["words"] > out["ordinary_caption_words"] + 4:
+        notes.append("caption tells the story/payoff in words, unlike their usual posts")
+    elif out["ordinary_caption_words"] is not None and b["words"] + 4 < out["ordinary_caption_words"]:
+        notes.append("caption is much shorter than usual")
+    out["differences"] = notes
+    return out
+
+
+async def contrast(p: McpProvider, breakout_id: int, at: dt.datetime | None = None) -> dict:
+    at = at or now()
+    with session_scope() as db:
+        r = db.get(BreakoutPost, breakout_id)
+        handle, bd = r.handle, {"video_id": r.video_id, "views": r.views, "duration_s": r.duration_s, "caption": r.caption}
+    o = await p.call("vidiq_tiktok_profile_videos", {"handle": handle})
+    vids = NV.profile_video_rows(o.result.data if o.result.data is not None else _out_text(o)) if o.result.ok else []
+    stats = contrast_stats(bd, vids) | {"at": at.isoformat(), "call_id": o.call_id}
+    with session_scope() as db:
+        r = db.get(BreakoutPost, breakout_id)
+        r.analysis = {**(r.analysis or {}), "contrast": stats}
+        st = _state(db)
+        st["contrasts"] = [t for t in st.get("contrasts", []) if (_iso_dt(t) or at) > at - dt.timedelta(days=30)] + [at.isoformat()]
+        _save_state(db, st)
+    log("research", "contrast", handle=handle, available=stats.get("available"), videos=len(vids))
+    return {"handle": handle, "videos": len(vids), "available": stats.get("available"), "status": o.result.status}
 
 
 # ------------------------------------------------------------------------------- on-demand tools

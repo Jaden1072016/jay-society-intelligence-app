@@ -213,3 +213,14 @@ video.preview { width: 100%; max-height: 70vh; background: #000; border-radius: 
 @media (min-width: 1400px) {
   .cols.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+
+/* radar-3 idea brief */
+.chip.ok { background: rgba(37, 180, 120, .16); color: #5fd6a3; }
+.chip.warn { background: rgba(224, 165, 38, .16); color: var(--warn); }
+.brief { display: grid; gap: 12px; margin: 6px 0 12px; }
+.brief-sec h4 { margin: 0 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-2); display: flex; gap: 6px; align-items: center; }
+.brief-sec p { margin: 0 0 6px; }
+.ticks, .steps-list { margin: 0; padding-left: 18px; display: grid; gap: 3px; font-size: 14px; }
+.ticks li::marker { content: "✓  "; color: #5fd6a3; }
+.brief .kv { margin: 0; }
+@media (min-width: 960px) { .brief { grid-template-columns: 1fr 1fr; } .brief .kv, .brief-sec:has(.comps) { grid-column: 1 / -1; } }

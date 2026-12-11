@@ -23,7 +23,7 @@ from pathlib import Path
 from .. import intel
 
 WEIGHTS = {"entertainment": 0.25, "hook": 0.20, "similarity": 0.20, "intensity": 0.15, "coherence": 0.10, "target_fit": 0.10}
-TARGETS = {"dance": (8, 20), "lifestyle": (12, 35), "rizz": (15, 45), "interviews": (20, 60), "talking": (15, 50),
+TARGETS = {"videochat": (20, 60), "relatable": (10, 35), "dance": (8, 20), "lifestyle": (12, 35), "rizz": (15, 45), "interviews": (20, 60), "talking": (15, 50),
            "reactions": (12, 40), "gta": (12, 45), "streaming": (10, 40), "general": (12, 45)}
 STEP = 0.5  # seconds per timeline sample
 MAX_ANALYZE_S = 1800
@@ -133,7 +133,7 @@ def enhancement_advice(info: dict, an: dict, category: str | None = None) -> lis
     needs_speech = category not in ("dance", "lifestyle")
     if needs_speech and (an.get("silence_share") or 0) > 0.15:
         tips.append({"key": "jumpcut", "text": f"{round(an['silence_share'] * 100)}% of the video is pauses; remove gaps over 0.8 s.",
-                     "default": category in ("talking", "interviews", "rizz", "reactions")})
+                     "default": category in ("talking", "interviews", "rizz", "reactions", "videochat", "relatable")})
     tips.append({"key": "color", "text": "Mild contrast and saturation lift.", "default": False})
     tips.append({"key": "denoise", "text": "Reduce background hiss in the audio.", "default": False})
     return tips

@@ -181,7 +181,9 @@ def _populate():
                                            posted_at=now - dt.timedelta(days=2)))
 
 
-def test_radar_builds_ranked_evidence_backed_ideas():
+def test_radar_without_research_returns_only_labelled_speculative_ideas():
+    """No breakout research yet: never fill the radar with trending searches. At most 2 clearly speculative,
+    brand-fit ideas (here GTA RP related searches); general trending items like a Christmas mantel never appear."""
     from sqlalchemy import select
 
     from jsi import radar
@@ -189,26 +191,16 @@ def test_radar_builds_ranked_evidence_backed_ideas():
     _populate()
     with session_scope() as db:
         res = radar.build(db)
-    assert res["ideas"] >= 3
+    assert res["researched"] == 0 and 1 <= res["speculative"] <= 2
     with session_scope() as db:
         run = db.scalars(select(RadarRun)).one()
+        assert run.algorithm_version == "radar-3" and run.timing["experiment_slots_et"] == ["16:00", "19:00"]
         ideas = db.scalars(select(RadarIdea).order_by(RadarIdea.rank)).all()
-        assert run.timing["experiment_slots_et"] == ["16:00", "19:00"]
-        scores = [i.score for i in ideas]
-        assert scores == sorted(scores, reverse=True)
-        kinds = {i.kind for i in ideas}
-        assert {"search_trend", "sound", "creator_format"} <= kinds
+        assert all(i.evidence_level == "speculative" and i.confidence == "low" for i in ideas)
         titles = " ".join(i.title.lower() for i in ideas)
-        assert "christmas mantel" not in titles  # off-audience trend filtered
-        for i in ideas:
-            assert i.evidence and all(e["label"] in ("measured", "estimated", "hypothesis") for e in i.evidence)
-            assert set(i.components) == {"trend_momentum", "creator_breakout", "audience_relevance", "own_history",
-                                         "competition", "feasibility"}
-            assert abs(sum(c["weight"] for c in i.components.values()) - 1.0) < 1e-9
-            assert i.hashtags[-1]["tag"] == "#jaysociety"
-            assert i.post_time_et
-        gta = [i for i in ideas if i.category == "gta"]
-        assert gta and gta[0].components["own_history"]["value"] > 0.5  # GTA is the account's best category
+        assert "christmas" not in titles and "fortnite" not in titles
+        assert ideas[0].category == "gta" and "gta rp" in titles
+        assert "speculative" in ideas[0].details["opportunity"].lower()
 
 
 def test_health_report_tolerates_days_without_activity():

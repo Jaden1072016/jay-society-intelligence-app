@@ -84,9 +84,9 @@ def test_settings_validation(client):
     csrf = login(client)
     h = {"x-csrf-token": csrf}
     assert client.put("/api/settings/watchlist_creators_per_day", json=1, headers=h).status_code == 404  # retired
-    assert client.put("/api/settings/vidiq_plan", json={"reserve_share": 2}, headers=h).status_code == 422
+    assert client.put("/api/settings/vidiq_plan", json={"reserve_credits": 500}, headers=h).status_code == 422
     assert client.put("/api/settings/vidiq_plan", json={"hack": 1}, headers=h).status_code == 422
-    assert client.put("/api/settings/vidiq_plan", json={"reserve_share": 0.4}, headers=h).status_code == 200
+    assert client.put("/api/settings/vidiq_plan", json={"reserve_credits": 25, "topic_every_days": 5}, headers=h).status_code == 200
     assert client.put("/api/settings/activity_hours_tz", json="Mars/Base", headers=h).status_code == 422
     assert client.put("/api/settings/activity_hours_tz", json="UTC", headers=h).status_code == 200
     assert client.put("/api/settings/media_processing_enabled", json="yes", headers=h).status_code == 422
@@ -210,3 +210,33 @@ async def test_refresh_single_flight(monkeypatch):
     toks = await asyncio.gather(*[tiktok_oauth.get_access_token() for _ in range(5)])
     assert calls.count("refresh_token") == 1
     assert len(set(toks)) == 1
+
+
+def test_profile_and_categories_are_editable_and_validated(client):
+    from jsi import seed
+    csrf = login(client)
+    h = {"x-csrf-token": csrf}
+    s = client.get("/api/settings").json()
+    prof, cats = s["audience_profile"], s["categories"]
+    assert prof["age_range"] == [18, 29] and "videochat" in cats
+
+    prof2 = {**prof, "age_range": [18, 26], "exclude_terms": prof["exclude_terms"] + ["Fortnite"]}
+    assert client.put("/api/settings/audience_profile", json=prof2, headers=h).status_code == 200
+    assert client.put("/api/settings/audience_profile", json={**prof, "age_range": [30, 20]}, headers=h).status_code == 422
+    got = client.get("/api/settings").json()["audience_profile"]
+    assert got["age_range"] == [18, 26] and "fortnite" in got["exclude_terms"]
+
+    cats2 = dict(cats)
+    cats2["lifestyle"] = {**cats["lifestyle"], "enabled": False}
+    cats2["podcasts"] = {"label": "Podcast clips", "research_query": "Funny podcast clips with young hosts",
+                         "audience": {"ages": [18, 28], "gender": "mixed", "interests": ["comedy"]},
+                         "include_terms": ["podcast"], "seeds": ["podcast clips"], "priority": 2}
+    assert client.put("/api/settings/categories", json=cats2, headers=h).status_code == 200
+    bad = {**cats2, "Bad Key": cats2["podcasts"]}
+    assert client.put("/api/settings/categories", json=bad, headers=h).status_code == 422
+    nothing = {**cats2, "podcasts": {**cats2["podcasts"], "include_terms": []}}
+    assert client.put("/api/settings/categories", json=nothing, headers=h).status_code == 422
+    from jsi.db import session_scope
+    with session_scope() as db:
+        active = seed.categories(db)
+    assert "podcasts" in active and "lifestyle" not in active

@@ -26,10 +26,12 @@ ET = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
 
 LEXICON: dict[str, list[str]] = {
-    "interviews": ["omegle", "monkey app", "interview", "asking strangers", "ome tv", "street interview", "monkey"],
+    "videochat": ["omegle", "monkey app", "ome tv", "ometv", "umingle", "video chat", "omegle rizz"],
+    "interviews": ["interview", "asking strangers", "street interview", "podcast"],
+    "relatable": ["relatable", "pov", "skit"],
     "rizz": ["rizz", "dating", "pickup", "girlfriend", "crush", "date", "flirt"],
     "reactions": ["reaction", "reacting", "react", "reactionvideos", "watching"],
-    "talking": ["opinion", "hot take", "storytime", "story time", "rant", "debate", "talk"],
+    "talking": ["opinion", "hot take", "storytime", "story time", "rant", "debate"],
     "dance": ["dance", "dancing", "choreo", "dancetrend", "music", "song", "remix"],
     "gta": ["gta", "gta rp", "gtarp", "gta 6", "gtavi", "gta vi", "vice city", "leonida", "los santos", "fivem"],
     "streaming": ["stream", "streamer", "kick", "twitch", "livestream", "streamerclips", "kai cenat", "ishowspeed",

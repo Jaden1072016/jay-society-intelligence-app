@@ -85,7 +85,7 @@ async def breakout_search(body: SearchIn, owner: Owner = Depends(require_owner))
     _need_confirm(body.confirm, research.CALL)
     with session_scope() as db:
         _check_affordable(db, research.CALL)
-        cats = seed.get_setting(db, "categories") or {}
+        cats = seed.categories(db)
     cat = body.category if body.category in cats else next(iter(cats), "general")
     if _vidiq_lock.locked():
         raise HTTPException(409, "Another vidIQ request is running")

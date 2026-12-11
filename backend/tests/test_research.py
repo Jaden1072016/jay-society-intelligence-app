@@ -1,6 +1,8 @@
 """Phase 3 research: vidIQ markdown parsing, credit pacing, handle verification, comparables, timezone."""
 import datetime as dt
 import math
+import re
+from collections import Counter
 
 from sqlalchemy import select
 
@@ -10,6 +12,7 @@ from jsi.models import BreakoutPost, Creator, RadarIdea
 from tests.test_jobs import Fake
 
 OUT = open("tests/fixtures/vidiq_outliers.md").read()
+VC = open("tests/fixtures/vidiq_outliers_videochat.md").read()
 PROF = open("tests/fixtures/vidiq_profile.md").read()
 UTC = dt.timezone.utc
 
@@ -40,10 +43,16 @@ def test_credit_plan_paces_and_protects_addons():
     with session_scope() as db:
         _balance(db)
         plan = research.credit_plan(db)
-        # reserve 30% of 150 = 45; pool = 100-45 = 55 (also bounded by monthly cap 100 - reserve share)
-        assert plan["reserve"] == 45 and plan["auto_pool"] == 55 and plan["days_left"] == 9
-        assert plan["today_auto"] == 5  # 55/9 = 6.1 -> one 5-credit call; leftovers roll forward
+        # fixed reserve 20 for on-demand tools; pool = 100 renewable - 20
+        assert plan["reserve"] == 20 and plan["auto_pool"] == 80 and plan["days_left"] == 9
         assert plan["addon"] == 20  # never part of the pool
+        # categories never researched -> one-time catch-up (30), bounded by the daily cap (20 in tests)
+        assert plan["bootstrap"] and plan["today_auto"] == 20
+        st = {"topics": {k: dt.datetime.now(UTC).isoformat() for k in seed.categories(db)}}
+        research._save_state(db, st)
+        db.flush()
+        paced = research.credit_plan(db)
+        assert not paced["bootstrap"] and paced["today_auto"] == 5  # 80/9 = 8.9 -> one 5-credit call
         _balance(db, renewable=100, reset_in_days=1.5)
         late = research.credit_plan(db)
         assert late["reserve_released"] and late["reserve"] == 0 and late["today_auto"] == 20  # capped by daily cap
@@ -56,32 +65,50 @@ def test_credit_plan_without_balance_spends_nothing():
         assert research.credit_plan(db)["today_auto"] == 0
 
 
-async def test_run_daily_verifies_then_researches():
+async def test_run_daily_researches_categories_before_verifying_handles():
     with session_scope() as db:
         seed.run(db)
         _balance(db)
-        unverified = sorted(c.handle for c in db.scalars(select(Creator).where(Creator.handle_status == "unverified")))
-    assert "pontiacmadeddg" not in unverified and "ddg" not in unverified and "lacy" not in unverified
+    p = Fake({"vidiq_instagram_tiktok_outlier_search": OUT, "vidiq_tiktok_profile": PROF})
+    res = await research.run_daily(p)
+    tasks = [d["task"] for d in res["done"]]
+    assert tasks == ["topic"] * 4  # 20 credits today, all on category research
+    cats_done = [d["category"] for d in res["done"]]
+    with session_scope() as db:
+        cats = seed.categories(db)
+    assert all(cats[c]["priority"] == 1 for c in cats_done)  # owner's priority-1 categories first
+    q = p.calls[0][1]
+    assert q["followersMax"] == 100_000 and q["resultsPerPlatform"] == 20 and q["outlierScoreMin"] == 3.0
+    assert q["query"] == cats[cats_done[0]]["research_query"] and "Global: false" in q["audienceQuery"]
+    ages = cats[cats_done[0]]["audience"]["ages"]
+    assert f"{ages[0]}-{ages[1]}" in q["audienceQuery"]  # each category's own audience
+    assert sum(1 for _t, _a in p.calls) * 5 <= 20
+
+
+async def test_run_daily_verifies_handles_once_research_is_fresh():
+    with session_scope() as db:
+        seed.run(db)
+        _balance(db)
+        research._save_state(db, {"topics": {k: dt.datetime.now(UTC).isoformat() for k in seed.categories(db)}})
     sweep_md = OUT.replace("@jasontheween", "@fanum").replace("Twitch-Jasontheween", "x")
 
     def outlier(args):
         return sweep_md if args.get("creatorHandles") else OUT
-
-    def profile(args):
-        if args["handle"] == "rakai":
-            return "Profile not found for @rakai"
-        return PROF.replace("@lacy", "@" + args["handle"])
-    p = Fake({"vidiq_instagram_tiktok_outlier_search": outlier, "vidiq_tiktok_profile": profile})
+    p = Fake({"vidiq_instagram_tiktok_outlier_search": outlier, "vidiq_tiktok_profile": PROF})
     res = await research.run_daily(p)
     tasks = [d["task"] for d in res["done"]]
-    assert tasks[0] == "verify_sweep" and tasks.count("verify_profile") == 3  # verify budget 20 = sweep + 3 profiles
-    assert "fanum" in res["done"][0]["confirmed"]
+    assert tasks == ["watchlist_sweep"]  # 5 credits/day pace: the watchlist sweep comes before handle checks
     with session_scope() as db:
-        fan = db.scalar(select(Creator).where(Creator.handle == "fanum"))
-        assert fan.handle_status == "verified" and fan.followers == 1_700_000
         assert db.scalar(select(BreakoutPost).where(BreakoutPost.query_key == "watchlist"))
-    # every call stayed within the plan
-    assert sum(1 for t, _ in p.calls) * 5 <= 20
+
+
+async def test_topic_tiers_rotate_per_category():
+    with session_scope() as db:
+        seed.run(db)
+    p = Fake({"vidiq_instagram_tiktok_outlier_search": OUT})
+    for _ in range(4):
+        await research.topic_research(p, "gta")
+    assert [a["followersMax"] for _t, a in p.calls] == [100_000, 25_000, 5_000, 100_000]
 
 
 async def test_not_found_handle_gets_alternate():
@@ -96,24 +123,59 @@ async def test_not_found_handle_gets_alternate():
         assert db.scalar(select(Creator).where(Creator.handle == "2xrakai")).handle_status == "unverified"
 
 
-async def test_topic_research_stores_and_radar_cites_comparables():
+def _fresh(md: str) -> str:
+    """Fixture dates relative to today so the 30-day evidence window holds whenever tests run."""
+    day = (dt.datetime.now(UTC) - dt.timedelta(days=5)).date().isoformat()
+    return re.sub(r"posted \d{4}-\d{2}-\d{2}", f"posted {day}", md)
+
+
+async def test_radar_researched_ideas_pass_the_gate_and_carry_a_full_brief():
     with session_scope() as db:
         seed.run(db)
-    p = Fake({"vidiq_instagram_tiktok_outlier_search": OUT})
-    r = await research.topic_research(p, "streaming")
-    assert r["posts"] == 2 and r["new"] == 2
-    args = p.calls[0][1]
-    assert args["platforms"] == ["tiktok"] and args["audienceQuery"].startswith("Culture/Region:")
+    p = Fake({"vidiq_instagram_tiktok_outlier_search": _fresh(VC)})
+    r = await research.topic_research(p, "videochat")
+    assert r["posts"] == 8
     with session_scope() as db:
         out = radar.build(db)
-        assert out["ideas"] >= 1
-        ideas = db.scalars(select(RadarIdea)).all()
-        bf = [i for i in ideas if i.kind == "breakout_format"]
-        assert bf, "breakout formats become ideas"
-        i = bf[0]
-        assert any(e.get("ref", "").startswith("https://www.tiktok.com/") for e in i.evidence)
-        assert any(e.get("kind") == "comparables" for e in i.evidence)
-        assert i.hook.startswith("Like @")
+        # monkeys-and-humans, random children and nail-auction videos are rejected before ranking
+        assert out["rejected"].get("excluded", 0) == 3 and out["eligible_breakouts"] == 5
+        ideas = db.scalars(select(RadarIdea).order_by(RadarIdea.rank)).all()
+    assert ideas and all(i.evidence_level == "researched" for i in ideas)
+    assert [i.score for i in ideas] == sorted([i.score for i in ideas], reverse=True)
+    assert max(Counter(i.category for i in ideas).values()) <= 2
+    vc = next(i for i in ideas if i.category == "videochat")
+    d = vc.details
+    for k in ("concept", "why_fit", "opportunity", "instructions", "duration", "caption", "freshness", "inspiration"):
+        assert d.get(k), k
+    assert d["pattern"] and len({x["handle"] for x in d["inspiration"]}) >= 2
+    assert all(x["url"].startswith("https://www.tiktok.com/@") and x["outlier_score"] >= 3 for x in d["inspiration"])
+    assert "video chat" in d["concept"].lower() and d["concept"].startswith("You")
+    assert any("Monkey / Omegle" in w for w in d["why_fit"])
+    assert vc.hook and vc.post_time_et and vc.sound and vc.hashtags[-1]["tag"] == "#jaysociety"
+    assert vc.confidence in ("high", "medium")
+    assert set(vc.components) == set(radar.WEIGHTS)
+
+
+async def test_radar_skips_research_from_off_brand_topics():
+    with session_scope() as db:
+        seed.run(db)
+    only_bad = _fresh(VC).split("**@33intheclip**")[0]  # hurricane-tagged video chat + 3 off-brand videos
+    p = Fake({"vidiq_instagram_tiktok_outlier_search": only_bad})
+    await research.topic_research(p, "videochat")
+    with session_scope() as db:
+        out = radar.build(db)
+    assert out["researched"] == 1 and out["eligible_breakouts"] == 1  # only the real video-chat compilation survives
+
+
+def test_contrast_compares_breakout_with_ordinary_posts():
+    vids = [{"video_id": str(i), "views": v, "duration_s": d, "caption": "gm #fyp"}
+            for i, (v, d) in enumerate([(3000, 60), (4000, 55), (2500, 70), (3500, 65)])]
+    bd = {"video_id": "x", "views": 528_000, "duration_s": 20, "caption": "she gave me wings and called me mother in the same breath #omegle"}
+    c = research.contrast_stats(bd, vids)
+    assert c["available"] and c["ordinary_median_views"] == 3250
+    assert any("shorter than usual" in n for n in c["differences"])
+    assert any("caption tells the story" in n for n in c["differences"])
+    assert research.contrast_stats(bd, vids[:2])["available"] is False
 
 
 def test_timezone_fit_prefers_utc_for_international_mix():

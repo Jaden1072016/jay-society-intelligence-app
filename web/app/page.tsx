@@ -11,7 +11,19 @@ type Idea = {
   score: number; confidence: string; components: Record<string, Comp>;
   evidence: { text: string; label: string; source: string; ref?: string; kind?: string; items?: Comparable[] }[];
   hashtags: { tag: string; posts: number | null; size: string }[] | null; keywords: string[] | null;
-  sound: { name: string; artist: string; rank: number } | null; post_time_et: string | null; status: string;
+  sound: { name: string; artist?: string; rank?: number; note?: string; label?: string } | null; post_time_et: string | null; status: string;
+  evidence_level?: "researched" | "speculative" | null;
+  details?: Details | null;
+};
+type Inspiration = {
+  url: string | null; handle: string; followers: number | null; views: number | null; outlier_score: number | null;
+  creator_median: number | null; duration_s: number | null; posted_at: string | null; concept: string | null;
+};
+type Details = {
+  concept: string; template?: string | null; category_label: string; why_fit: string[]; opportunity: string;
+  instructions: string[]; duration: string | null; caption: string; caption_label: string; pattern?: boolean;
+  freshness: { newest_breakout_posted?: string | null; newest_age_days?: number | null; researched_at?: string | null };
+  inspiration: Inspiration[];
 };
 type Comparable = {
   video_id: string; handle: string; url: string | null; views: number | null; outlier_score: number | null;
@@ -31,7 +43,94 @@ type Today = {
 const COMP_NAMES: Record<string, string> = {
   trend_momentum: "Trend momentum", creator_breakout: "Creator breakout", audience_relevance: "Audience fit",
   own_history: "Your history", competition: "Room to win", feasibility: "Easy to make",
+  breakout_strength: "Breakout strength", fit: "Brand + viewer fit", recency: "Recency", replicability: "Easy to make",
+  small_creator: "Small-creator signal", evidence: "Evidence",
 };
+
+function ago(iso?: string | null) {
+  if (!iso) return null;
+  const days = Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);
+  return days <= 0 ? "today" : days === 1 ? "1 day ago" : `${days} days ago`;
+}
+
+function Inspirations({ items }: { items: Inspiration[] }) {
+  if (!items.length) return null;
+  return (
+    <ul className="comps" aria-label="Inspiration videos">
+      {items.map((c, k) => (
+        <li key={k}>
+          <span className="score sm" title="Views compared with this creator's usual (median) views">
+            {c.outlier_score != null ? `${c.outlier_score}x` : "?"}
+          </span>
+          <div className="grow">
+            <strong>@{c.handle}</strong>{" "}
+            <span className="muted">
+              {fmtNum(c.followers)} followers · {fmtNum(c.views)} views vs {fmtNum(c.creator_median)} usual
+              {c.duration_s ? ` · ${Math.round(c.duration_s)}s` : ""}{c.posted_at ? ` · ${ago(c.posted_at)}` : ""}
+            </span>
+            {c.concept && <div className="small clamp">{c.concept}</div>}
+          </div>
+          {c.url && <a href={c.url} target="_blank" rel="noopener noreferrer">Watch</a>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Brief({ i }: { i: Idea }) {
+  const b = i.details!;
+  const tags = (i.hashtags || []).map((h) => h.tag).join(" ");
+  return (
+    <div className="brief">
+      <div className="brief-sec">
+        <h4>Why it fits Jay Society</h4>
+        <ul className="ticks">{b.why_fit.map((w, k) => <li key={k}>{w}</li>)}</ul>
+      </div>
+      <div className="brief-sec">
+        <h4>The opportunity <Label kind={i.evidence_level === "researched" ? "measured" : "hypothesis"} /></h4>
+        <p>{b.opportunity}</p>
+        <Inspirations items={b.inspiration} />
+      </div>
+      {i.hook && (
+        <div className="brief-sec">
+          <h4>Hook (first 3 seconds) <Label kind="ai-suggested" /></h4>
+          <p>{i.hook}</p>
+        </div>
+      )}
+      {!!b.instructions?.length && (
+        <div className="brief-sec">
+          <h4>How to record it</h4>
+          <ol className="steps-list">{b.instructions.map((s, k) => <li key={k}>{s}</li>)}</ol>
+        </div>
+      )}
+      <dl className="kv">
+        {b.duration && (<><dt>Length</dt><dd>{b.duration}</dd></>)}
+        <dt>Caption</dt>
+        <dd>{b.caption} <CopyButton text={b.caption} /> <span className="muted small">{b.caption_label}</span></dd>
+        {!!i.keywords?.length && (<><dt>Keywords</dt><dd>{i.keywords.join(" · ")} <Label kind="measured" /></dd></>)}
+        {tags && (<><dt>Hashtags</dt><dd>{tags} <CopyButton text={tags} /></dd></>)}
+        {i.sound && (
+          <>
+            <dt>Sound</dt>
+            <dd>
+              {i.sound.name}{i.sound.artist ? ` by ${i.sound.artist}` : ""} {i.sound.label && <Label kind={i.sound.label} />}
+              {i.sound.note && <div className="muted small">{i.sound.note}</div>}
+            </dd>
+          </>
+        )}
+        {i.post_time_et && (<><dt>Post at</dt><dd>{fmtSlot(i.post_time_et)} ET</dd></>)}
+        <dt>Confidence</dt>
+        <dd>
+          <Confidence level={i.confidence} />{" "}
+          <span className="muted small">
+            {b.freshness?.newest_breakout_posted ? `newest evidence posted ${ago(b.freshness.newest_breakout_posted)}` : "no evidence video"}
+            {b.freshness?.researched_at ? `, researched ${ago(b.freshness.researched_at)}` : ""}
+          </span>
+        </dd>
+      </dl>
+    </div>
+  );
+}
 const KIND: Record<string, string> = {
   search_trend: "Search trend", sound: "Sound", creator_format: "Creator format", own_winner: "Your winner", breakout_format: "Breakout format",
 };
@@ -120,11 +219,21 @@ export default function TodayPage() {
             </Empty>
           )}
 
-          {d.run && (
+          {d.run && d.run.inputs.algorithm === "radar-3" && (
             <p className="muted small">
-              {ideas.length} ideas · built {fmtWhen(d.run.built_at)} from {d.run.inputs.keywords_scored} keywords,{" "}
-              {d.run.inputs.sounds} sounds, {(d.run.inputs.breakout_posts ?? 0) + (d.run.inputs.creator_breakouts ?? 0)} breakout videos and your {d.run.inputs.own_videos} videos
+              {d.run.inputs.researched_ideas} researched{d.run.inputs.speculative_ideas ? ` + ${d.run.inputs.speculative_ideas} speculative` : ""} ·
+              built {fmtWhen(d.run.built_at)} from {d.run.inputs.eligible_breakouts} on-brand breakout videos
+              {Object.values(d.run.inputs.rejected || {}).length
+                ? ` (${Object.values(d.run.inputs.rejected as Record<string, number>).reduce((a, b) => a + b, 0)} off-brand or off-audience videos filtered out)`
+                : ""}
+              {d.run.inputs.researched_categories?.length ? ` · researched: ${d.run.inputs.researched_categories.map((c: string) => d.category_labels[c] || c).join(", ")}` : ""}
             </p>
+          )}
+          {d.run && d.run.inputs.algorithm === "radar-3" && ideas.length === 0 && (
+            <Empty title="Nothing passed today's checks">
+              No idea met the brand, ideal-viewer and evidence requirements today. Category research continues daily
+              within the vidIQ credit plan; ideas appear here once real breakout videos back them.
+            </Empty>
           )}
 
           <div className="cols">
@@ -139,32 +248,46 @@ export default function TodayPage() {
                 <div className="idea-head">
                   <span className="rank">{i.rank}</span>
                   <span className="chip">{d.category_labels[i.category] || i.category}</span>
-                  <span className="chip ghost">{KIND[i.kind] || i.kind}</span>
+                  {i.evidence_level === "researched" && (
+                    <span className="chip ok" title="Backed by real breakout videos">
+                      Researched{i.details?.pattern ? ` · ${new Set(i.details.inspiration.map((x) => x.handle)).size} creators` : ""}
+                    </span>
+                  )}
+                  {i.evidence_level === "speculative" && (
+                    <span className="chip warn" title="Fits your brand but no breakout video backs it yet">Speculative</span>
+                  )}
+                  {!i.evidence_level && <span className="chip ghost">{KIND[i.kind] || i.kind}</span>}
                   <span className="score" title="Opportunity score (0-100)">{Math.round(i.score)}</span>
                 </div>
                 <h2>{i.title}</h2>
                 <p className="action">{i.action}</p>
-                {i.hook && (
-                  <p className="hook">
-                    <span className="hook-k">Hook</span> {isTemplate ? i.hook!.replace(/^Template:\s*/, "") : i.hook}{" "}
-                    <Label kind={isTemplate ? "template" : "ai-suggested"} />
-                  </p>
-                )}
-                <div className="idea-meta">
-                  {i.post_time_et && <span>Post {fmtSlot(i.post_time_et)} ET</span>}
-                  <Confidence level={i.confidence} />
-                  <span>{comps.length ? `${comps.length} comparable video${comps.length === 1 ? "" : "s"}` : "no comparable yet"}</span>
-                </div>
-                <Comparables items={comps} />
-                {tags && (
-                  <div className="tags">
-                    <span>{tags}</span>
-                    <CopyButton text={tags} />
-                  </div>
+                {i.details ? (
+                  <Brief i={i} />
+                ) : (
+                  <>
+                    {i.hook && (
+                      <p className="hook">
+                        <span className="hook-k">Hook</span> {isTemplate ? i.hook!.replace(/^Template:\s*/, "") : i.hook}{" "}
+                        <Label kind={isTemplate ? "template" : "ai-suggested"} />
+                      </p>
+                    )}
+                    <div className="idea-meta">
+                      {i.post_time_et && <span>Post {fmtSlot(i.post_time_et)} ET</span>}
+                      <Confidence level={i.confidence} />
+                      <span>{comps.length ? `${comps.length} comparable video${comps.length === 1 ? "" : "s"}` : "no comparable yet"}</span>
+                    </div>
+                    <Comparables items={comps} />
+                    {tags && (
+                      <div className="tags">
+                        <span>{tags}</span>
+                        <CopyButton text={tags} />
+                      </div>
+                    )}
+                  </>
                 )}
                 <div className="row gap">
                   <button className="btn small ghost" onClick={() => setOpen(isOpen ? null : i.id)} aria-expanded={isOpen}>
-                    {isOpen ? "Hide why" : "Why this?"}
+                    {isOpen ? "Hide score" : "Score details"}
                   </button>
                   <span className="spacer" />
                   <button className="btn small primary" onClick={() => makeIt(i)}>Make this</button>
@@ -211,7 +334,7 @@ export default function TodayPage() {
                       </tbody>
                     </table>
                     <p className="muted small">
-                      Components with no data are left out and the rest re-weighted, which lowers confidence.
+                      Only ideas that pass the brand and ideal-viewer checks are scored. Missing data counts as weak, never as a pass.
                     </p>
                   </div>
                 )}

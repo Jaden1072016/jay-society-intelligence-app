@@ -380,7 +380,7 @@ async def daily(trigger: str = "cron") -> dict:
             return {"status": "skipped", "reason": "already running"}
         with session_scope() as db:
             seed.run(db)
-            categories = seed.get_setting(db, "categories")
+            categories = seed.categories(db)
         run = Run("daily", trigger)
         tt = token_status()
         if tt.get("connected") and tt.get("status") != "needs_reconnect":
