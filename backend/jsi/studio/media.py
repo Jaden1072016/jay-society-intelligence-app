@@ -68,26 +68,44 @@ def probe(path: Path) -> dict:
             "size_bytes": int(d.get("format", {}).get("size") or 0)}
 
 
-def _loudness(path: Path, dur: float) -> list[float]:
-    r = _run(["ffmpeg", "-hide_banner", "-nostats", "-t", str(min(dur, MAX_ANALYZE_S)), "-i", str(path),
-              "-af", "ebur128=framelog=verbose", "-f", "null", "-"])
+def _loudness(path: Path, dur: float) -> tuple[list[float], float | None]:
+    """Momentary loudness every STEP seconds plus the integrated loudness (LUFS).
+
+    FFmpeg >= 6 prints the per-frame log only at -loglevel verbose; without it the timeline would be empty
+    (that bug made every clip look equally quiet). Returns ([], None) when nothing could be measured."""
+    r = _run(["ffmpeg", "-hide_banner", "-nostats", "-loglevel", "verbose", "-t", str(min(dur, MAX_ANALYZE_S)),
+              "-i", str(path), "-af", "ebur128=framelog=verbose", "-f", "null", "-"])
     pts: dict[int, list[float]] = {}
     for m in re.finditer(r"t:\s*([\d.]+)\s+TARGET:.*?M:\s*(-?[\d.]+|-inf)", r.stderr):
         t, val = float(m.group(1)), m.group(2)
         lufs = -70.0 if val == "-inf" else max(-70.0, float(val))
         pts.setdefault(int(t / STEP), []).append(lufs)
+    summ = re.search(r"Integrated loudness:\s*I:\s*(-?[\d.]+|-inf)", r.stderr)
+    integrated = None
+    if summ and summ.group(1) != "-inf" and float(summ.group(1)) > -69.5:
+        integrated = round(float(summ.group(1)), 1)
+    if not pts:
+        return [], integrated
     n = int(math.ceil(min(dur, MAX_ANALYZE_S) / STEP))
     out, last = [], -70.0
     for i in range(n):
         if i in pts:
             last = statistics.mean(pts[i])
         out.append(round(last, 2))
-    return out
+    return out, integrated
 
 
-def _silences(path: Path, dur: float) -> list[tuple[float, float]]:
+def silence_threshold_db(integrated: float | None) -> float:
+    """Pauses are judged relative to how loud the video is: -35 dB for normal speech, lower for quiet recordings
+    (otherwise a quiet phone recording counts as one long pause and jump cuts would delete everything)."""
+    if integrated is None:
+        return -35.0
+    return float(max(-60.0, min(-30.0, round(integrated - 16))))
+
+
+def _silences(path: Path, dur: float, noise_db: float = -35.0) -> list[tuple[float, float]]:
     r = _run(["ffmpeg", "-hide_banner", "-nostats", "-t", str(min(dur, MAX_ANALYZE_S)), "-i", str(path),
-              "-af", "silencedetect=noise=-35dB:d=0.35", "-f", "null", "-"])
+              "-af", f"silencedetect=noise={noise_db}dB:d=0.35", "-f", "null", "-"])
     starts = [float(x) for x in re.findall(r"silence_start:\s*(-?[\d.]+)", r.stderr)]
     ends = [float(x) for x in re.findall(r"silence_end:\s*([\d.]+)", r.stderr)]
     out = []
@@ -106,12 +124,12 @@ def _cuts(path: Path, dur: float) -> list[float]:
 def analyze(path: Path, info: dict | None = None) -> dict:
     info = info or probe(path)
     dur = info["duration"]
-    loud = _loudness(path, dur) if info["has_audio"] else []
-    sil = _silences(path, dur) if info["has_audio"] else []
+    loud, integrated = _loudness(path, dur) if info["has_audio"] else ([], None)
+    noise_db = silence_threshold_db(integrated)
+    sil = _silences(path, dur, noise_db) if info["has_audio"] else []
     cuts = _cuts(path, dur)
-    voiced = [x for x in loud if x > -60]
     return {"step": STEP, "loudness": loud, "silences": sil, "cuts": cuts,
-            "integrated_lufs_est": round(statistics.mean(voiced), 1) if voiced else None,
+            "integrated_lufs_est": integrated, "silence_threshold_db": noise_db,
             "silence_share": round(sum(e - s for s, e in sil) / dur, 3) if dur else None,
             "cuts_per_s": round(len(cuts) / dur, 3) if dur else None}
 

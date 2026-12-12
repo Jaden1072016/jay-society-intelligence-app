@@ -22,9 +22,11 @@ ET = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
 
 SYSTEM_EXPERIMENTS = [
-    {"key": "slot_4pm_vs_7pm", "title": "4 PM vs 7 PM ET posting", "variable": "post_hour_et",
-     "hypothesis": "Posting around 7 PM ET (closer to your followers' activity peak) beats 4 PM ET.",
-     "arms": [{"key": "4pm", "label": "3-5 PM ET", "hours": [15, 16, 17]},
+    {"key": "slot_1pm_4pm_7pm", "title": "1 PM vs 4 PM vs 7 PM ET posting", "variable": "post_hour_et",
+     "hypothesis": "The follower-activity estimate says about 1 PM ET (one hour before your followers' peak). "
+                   "The radar rotates ideas through 1, 4 and 7 PM so your own views decide which hour wins.",
+     "arms": [{"key": "1pm", "label": "12-2 PM ET", "hours": [12, 13, 14]},
+              {"key": "4pm", "label": "3-5 PM ET", "hours": [15, 16, 17]},
               {"key": "7pm", "label": "6-8 PM ET", "hours": [18, 19, 20]}]},
     {"key": "short_vs_long", "title": "Short (≤20 s) vs longer videos", "variable": "duration",
      "hypothesis": "Short videos get a higher views index because more people finish them.",
@@ -35,7 +37,13 @@ SYSTEM_EXPERIMENTS = [
 ]
 
 
+RETIRED = {"slot_4pm_vs_7pm": "Replaced by the 1 PM vs 4 PM vs 7 PM test (it never tested the follower-activity hour)."}
+
+
 def seed_experiments(db: Session) -> None:
+    for e in db.scalars(select(Experiment).where(Experiment.key.in_(list(RETIRED)), Experiment.status != "archived")):
+        e.status = "archived"
+        e.result = {**(e.result or {}), "retired": RETIRED[e.key]}
     have = set(db.scalars(select(Experiment.key)))
     for e in SYSTEM_EXPERIMENTS:
         if e["key"] not in have:
@@ -107,13 +115,17 @@ def evaluate(db: Session, exp: Experiment, vids: list[dict] | None = None) -> di
                      "posts": [x["item_id"] for x in sorted(g, key=lambda x: -x["views_index"])[:5]]})
     res = {"arms": arms, "evaluated_at": dt.datetime.now(UTC).isoformat(), "label": "estimated",
            "posts_considered": len(vids)}
-    if len(arms) == 2 and all(a["n"] >= exp.min_per_arm for a in arms):
-        lo, hi = _boot_diff([x["views_index"] for x in groups[arms[0]["key"]]], [x["views_index"] for x in groups[arms[1]["key"]]])
-        res["diff_ci90"] = [lo, hi]
-        if lo > 0:
-            res["verdict"], res["winner"] = f"{arms[1]['label']} wins", arms[1]["key"]
-        elif hi < 0:
-            res["verdict"], res["winner"] = f"{arms[0]['label']} wins", arms[0]["key"]
+    if len(arms) >= 2 and all(a["n"] >= exp.min_per_arm for a in arms):
+        # best arm by median vs every other arm; a winner must beat each of them (90% bootstrap interval > 0)
+        best = max(arms, key=lambda a: a["median_index"])
+        bvals = [x["views_index"] for x in groups[best["key"]]]
+        cis = {}
+        for a in arms:
+            if a is not best:
+                cis[a["key"]] = _boot_diff([x["views_index"] for x in groups[a["key"]]], bvals)
+        res["diff_ci90"] = {k: list(v) for k, v in cis.items()}
+        if all(lo > 0 for lo, _hi in cis.values()):
+            res["verdict"], res["winner"] = f"{best['label']} wins", best["key"]
         else:
             res["verdict"] = "No clear difference yet"
     else:

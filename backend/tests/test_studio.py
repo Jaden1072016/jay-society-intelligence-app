@@ -37,6 +37,8 @@ def test_probe_analyze_and_clip_score(sample):
     assert 23 < info["duration"] < 25 and info["width"] == 640 and info["has_audio"]
     an = media.analyze(sample, info)
     assert len(an["silences"]) >= 2 and len(an["loudness"]) >= 40
+    # the timeline must actually be measured (FFmpeg 6 needs -loglevel verbose; a flat -70 line hid the hype moment)
+    assert max(an["loudness"]) - min(an["loudness"]) > 10 and an["integrated_lufs_est"] is not None
     assert any(5.5 <= s <= 6.6 for s, _e in an["silences"])
     clips = media.score_clips(an, info["duration"], "talking", None)
     assert clips and all(0 <= c["score"] <= 100 for c in clips)
@@ -147,6 +149,25 @@ def test_illegal_transitions_refused():
                 P.move(p, bad)
 
 
+def test_humanizer_keeps_sentences_readable():
+    r = humanizer.rules("Get ready to dive into the most INSANE GTA moment — this is a game-changer!!! #gta")
+    assert r["text"] == "the most INSANE GTA moment, this is wild! #gta"
+    assert humanizer.rules("A testament to my journey, truly next-level")["text"] == "proof of my run, truly crazy"
+
+
+@needs_ffmpeg
+def test_quiet_recording_is_not_one_long_pause(tmp_path):
+    out = tmp_path / "quiet.mp4"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=size=320x568:rate=30:duration=20",
+                    "-f", "lavfi", "-i", "sine=frequency=220:duration=20", "-filter_complex",
+                    "[1:a]volume='if(between(t,8,10),0,0.03)':eval=frame[a]", "-map", "0:v", "-map", "[a]",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", str(out)], check=True)
+    an = media.analyze(out)
+    assert an["integrated_lufs_est"] < -30 and an["silence_threshold_db"] < -35
+    assert an["silence_share"] < 0.3 and any(7.5 <= s <= 8.6 for s, _e in an["silences"])
+    assert "loudnorm" in {t["key"] for t in media.enhancement_advice(media.probe(out), an, "talking")}
+
+
 def test_humanizer_rules():
     r = humanizer.rules("Unleash the chaos — dive into this game-changer!!! 🔥🔥🔥🔥🔥 #gta #gta #fyp")
     assert "unleash" not in r["text"].lower() and "game-changer" not in r["text"].lower() and "—" not in r["text"]
@@ -159,15 +180,15 @@ async def test_humanizer_ai_unavailable_without_key():
     assert r["available"] is False
 
 
-def _videos(db, n=14):
+def _videos(db, n=21):
     base = dt.datetime(2026, 10, 1, tzinfo=UTC)
     for i in range(n):
-        hour_et = 16 if i % 2 == 0 else 19
+        hour_et = (13, 16, 19)[i % 3]
         t = (base + dt.timedelta(days=i)).replace(hour=hour_et + 4)  # ET = UTC-4 in October
         db.add(OwnVideo(item_id=str(100 + i), create_time=t, caption=f"clip {i}", video_duration=15 if i % 3 else 40,
                         first_seen_at=t, last_seen_at=t))
         db.flush()
-        views = 1000 if hour_et == 16 else 3000
+        views = 3000 if hour_et == 13 else (1000 if hour_et == 16 else 1400) + 10 * i
         db.add(OwnVideoSnapshot(item_id=str(100 + i), observed_at=t + dt.timedelta(days=3), confirmed_until=t,
                                 metrics_hash=str(i), video_views=views, full_video_watched_rate=0.3, zero_filled=False,
                                 impression_sources=[{"key": "For You", "pct": 0.8 if views > 2000 else 0.5},
@@ -179,10 +200,11 @@ def test_lab_slot_experiment_finds_winner():
     with session_scope() as db:
         _videos(db)
         lab.run_all(db)
-        e = db.scalar(select(Experiment).where(Experiment.key == "slot_4pm_vs_7pm"))
+        e = db.scalar(select(Experiment).where(Experiment.key == "slot_1pm_4pm_7pm"))
         arms = {a["key"]: a for a in e.result["arms"]}
-        assert arms["4pm"]["n"] >= 5 and arms["7pm"]["n"] >= 5
-        assert e.result.get("winner") == "7pm" and e.result["diff_ci90"][0] > 0
+        assert all(arms[k]["n"] >= 5 for k in ("1pm", "4pm", "7pm"))
+        assert e.result.get("winner") == "1pm"
+        assert all(ci[0] > 0 for ci in e.result["diff_ci90"].values())
         att = lab.attribution(db)
         fy = next(s for s in att["sources"] if s["source"] == "For You")
         assert fy["corr_with_views_index"] > 0.3
@@ -192,9 +214,13 @@ def test_lab_slot_experiment_finds_winner():
 
 def test_lab_collecting_when_too_few():
     with session_scope() as db:
+        db.add(Experiment(key="slot_4pm_vs_7pm", title="old", hypothesis="old", variable="post_hour_et", arms=[],
+                          metric="views_index", min_per_arm=5, status="running", source="system"))
         _videos(db, 6)
         lab.run_all(db)
-        e = db.scalar(select(Experiment).where(Experiment.key == "slot_4pm_vs_7pm"))
+        old = db.scalar(select(Experiment).where(Experiment.key == "slot_4pm_vs_7pm"))
+        assert old.status == "archived" and "1 PM" in old.result["retired"]  # the stale 4 vs 7 PM test is retired
+        e = db.scalar(select(Experiment).where(Experiment.key == "slot_1pm_4pm_7pm"))
         assert e.result["verdict"].startswith("Collecting")
 
 

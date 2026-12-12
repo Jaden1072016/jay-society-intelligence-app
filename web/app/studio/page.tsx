@@ -52,7 +52,7 @@ function StatusCard({ st, reload }: { st: any; reload: () => void }) {
         </li>
         <li className="row">
           <span className="grow">Humanizer</span>
-          <span className={"badge " + (st.humanizer_ai ? "ok" : "")}>{st.humanizer_ai ? `rules + AI (${st.humanizer_used}/${st.humanizer_cap} this month)` : "rules only"}</span>
+          <span className={"badge " + (st.humanizer_ai ? "ok" : "")}>{st.humanizer_ai ? `rules + AI (shared AI budget, $${st.ai_monthly_usd_cap}/month cap)` : "rules only (AI layer off)"}</span>
         </li>
         <li className="row">
           <span className="grow">Posting</span>

@@ -84,7 +84,9 @@ function Experiment({ e, onChange }: { e: any; onChange: () => void }) {
           ))}
         </tbody>
       </table>
-      {r.diff_ci90 && <p className="small muted">90% interval for the difference: {r.diff_ci90[0]} to {r.diff_ci90[1]}</p>}
+      {r.diff_ci90 && (Array.isArray(r.diff_ci90)
+        ? <p className="small muted">90% interval for the difference: {r.diff_ci90[0]} to {r.diff_ci90[1]}</p>
+        : <p className="small muted">90% interval, best arm minus each other arm: {Object.entries(r.diff_ci90 as Record<string, number[]>).map(([k, v]) => `${k}: ${v[0]} to ${v[1]}`).join(" · ")}</p>)}
       <p className="muted small"><Label kind="estimated" /> {r.posts_considered ?? 0} posts considered · updated {fmtWhen(r.evaluated_at)}</p>
       {e.source === "owner" && (
         <button className="btn small ghost" onClick={async () => { await api(`/api/lab/experiments/${e.id}?status=archived`, { method: "PATCH" }); onChange(); }}>Archive</button>

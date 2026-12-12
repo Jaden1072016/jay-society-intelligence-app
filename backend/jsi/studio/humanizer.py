@@ -11,18 +11,18 @@ from __future__ import annotations
 
 import re
 
-import httpx
-
-from .. import budget
-from ..config import get_settings
 from ..db import session_scope
 from ..logging_setup import log
 
+# (pattern, replacement): hype words get a plain word so the sentence still reads; filler gets removed.
 AI_TELLS = [
-    r"\bunleash(ing|ed)?\b", r"\bdive (deep )?into\b", r"\bdelve\b", r"\bgame[- ]changer\b", r"\belevate\b",
-    r"\bin today'?s (fast[- ]paced )?(world|video)\b", r"\bembark\b", r"\bjourney\b", r"\btestament\b",
-    r"\bunlock\b", r"\bseamless(ly)?\b", r"\bnext[- ]level\b", r"\bmust[- ]see\b", r"\bdon'?t miss (out|this)\b",
-    r"\bwithout further ado\b", r"\bbuckle up\b", r"\bget ready to\b", r"\bjoin me as\b", r"\blet'?s go on\b",
+    (r"\b(this|that) (game[- ]changer|must[- ]see)\b", r"\1 one"), (r"\b(an? )?game[- ]changer\b", "wild"), (r"\b(an? )?must[- ]see\b", "wild"), (r"\bnext[- ]level\b", "crazy"),
+    (r"\bseamlessly\b", "smoothly"), (r"\bseamless\b", "smooth"), (r"\belevate\b", "level up"),
+    (r"\b(a |an |the )?testament to\b", "proof of"), (r"\bunleash(ing|ed)?\b", ""), (r"\bdive (deep )?into\b", ""),
+    (r"\bdelve( into)?\b", ""), (r"\bin today'?s (fast[- ]paced )?(world|video)\b", ""), (r"\bembark( on)?\b", ""),
+    (r"\b(this|my|our|the) journey\b", r"\1 run"), (r"\bunlock\b", "get"), (r"\bdon'?t miss (out|this)\b", ""),
+    (r"\bwithout further ado\b", ""), (r"\bbuckle up\b", ""), (r"\bget ready to\b", ""), (r"\bjoin me as\b", ""),
+    (r"\blet'?s go on\b", ""),
 ]
 MAX_CAPTION = 2200
 
@@ -30,10 +30,10 @@ MAX_CAPTION = 2200
 def rules(text: str, keep_hashtags: bool = True) -> dict:
     t = (text or "").strip()
     changes = []
-    for pat in AI_TELLS:
+    for pat, repl in AI_TELLS:
         if re.search(pat, t, re.I):
-            changes.append(f"removed AI-sounding phrase /{pat.strip(chr(92) + 'b')}/")
-            t = re.sub(pat, "", t, flags=re.I)
+            changes.append(f"{'replaced' if repl else 'removed'} AI-sounding phrase /{pat.replace(chr(92) + 'b', '')}/")
+            t = re.sub(pat, repl, t, flags=re.I)
     if "—" in t:
         t = t.replace(" — ", ", ").replace("—", ", ")
         changes.append("replaced em dashes")
@@ -53,6 +53,8 @@ def rules(text: str, keep_hashtags: bool = True) -> dict:
     body = re.sub(r"\s+([,.!?])", r"\1", body)
     body = re.sub(r"(^|[.!?]\s+)([,;]\s*)", r"\1", body)
     body = re.sub(r"\s{2,}", " ", body).strip(" ,;")
+    body = re.sub(r"\b(a|an|the|to|and|of)\s*([,.!?]|$)", r"\2", body, flags=re.I).strip(" ,;")
+    body = re.sub(r"\s+([,.!?])", r"\1", body)
     words = body.split()
     if words and sum(1 for w in words if w.isupper() and len(w) > 2) > len(words) / 2:
         body = body.capitalize()
@@ -66,56 +68,41 @@ def rules(text: str, keep_hashtags: bool = True) -> dict:
 
 
 def ai_available() -> bool:
-    return bool(get_settings().anthropic_api_key)
-
-
-def _ensure_ai_budget(db):
-    b = db.get(budget.Budget, "anthropic")
-    if b is None:
-        s = get_settings()
-        b = budget.Budget(provider="anthropic", monthly_cap=s.humanizer_monthly_calls, daily_cap=max(10, s.humanizer_monthly_calls // 5),
-                          per_call_max=1, enabled=True)
-        db.add(b)
-        db.flush()
-    return b
+    """Same switch as the rest of the AI layer: API key on Railway AND ai_engine.enabled."""
+    from .. import ai
+    with session_scope() as db:
+        return ai.available(db)[0]
 
 
 SYSTEM = ("You rewrite TikTok captions for a young creator (@thejaysociety: gaming, streamer culture, comedy, "
           "rizz, reactions). Write like a real 20-something posting from their phone: casual, short, specific, "
           "lowercase is fine, no corporate words, no 'unleash/dive into/game-changer', no em dashes, at most two "
-          "emojis, no hashtags in the sentence. Keep any facts, names and the joke. Return only the caption line.")
+          "emojis, no hashtags in the sentence. Keep any facts, names and the joke. Put the main search keyword "
+          "early if the context gives one. Give two options: one plain, one with a stronger hook.")
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["captions"],
+          "properties": {"captions": {"type": "array", "minItems": 1, "maxItems": 2,
+                                      "items": {"type": "string", "maxLength": 300}}}}
 
 
 async def ai_rewrite(text: str, context: str = "") -> dict:
-    s = get_settings()
-    if not s.anthropic_api_key:
-        return {"available": False, "reason": "Add ANTHROPIC_API_KEY in Railway to enable AI rewrites"}
+    """AI caption rewrite through the shared AI layer (one model, one dollar budget). Labelled AI-suggested;
+    the owner always picks the version. Rules run over the output as a final safety net."""
+    from .. import ai
     with session_scope() as db:
-        _ensure_ai_budget(db)
-        try:
-            rid = budget.reserve(db, "anthropic", 1)
-        except budget.BudgetRefused as e:
-            return {"available": True, "error": f"Monthly AI rewrite cap reached ({e})"}
-    used = 0
-    try:
-        async with httpx.AsyncClient(timeout=30) as c:
-            r = await c.post("https://api.anthropic.com/v1/messages",
-                             headers={"x-api-key": s.anthropic_api_key, "anthropic-version": "2023-06-01",
-                                      "content-type": "application/json"},
-                             json={"model": s.humanizer_model, "max_tokens": 300, "system": SYSTEM,
-                                   "messages": [{"role": "user", "content": f"Context: {context[:500]}\n\nCaption: {text[:1500]}"}]})
-        used = 1
-        if r.status_code != 200:
-            log("humanizer", "api error", status=r.status_code)
-            return {"available": True, "error": f"AI service returned {r.status_code}"}
-        out = "".join(b.get("text", "") for b in r.json().get("content", []) if b.get("type") == "text").strip()
-        tags = re.findall(r"#\w+", text)
-        final = rules(out, keep_hashtags=False)["text"]
-        if tags:
-            final = (final + " " + " ".join(dict.fromkeys(tags))).strip()
-        return {"available": True, "text": final[:MAX_CAPTION], "by": "ai", "label": "AI-suggested", "model": s.humanizer_model}
-    except httpx.HTTPError as e:
-        return {"available": True, "error": f"AI service unreachable ({type(e).__name__})"}
-    finally:
-        with session_scope() as db:
-            budget.settle(db, "anthropic", rid, 1, used, None)
+        ok, why = ai.available(db)
+        model = ai.config(db)["model"]
+    if not ok:
+        return {"available": False, "reason": f"AI rewrites are off: {why}"}
+    r = await ai.call_json(session_scope, "caption", SYSTEM, {"context": context[:500], "caption": text[:1500]},
+                           SCHEMA, model=model, max_tokens=600, effort="low", est_input_tokens=500)
+    if not r["ok"]:
+        return {"available": True, "error": r["error"]}
+    tags = list(dict.fromkeys(re.findall(r"#\w+", text)))
+    options = []
+    for c in r["data"].get("captions") or []:
+        final = rules(c, keep_hashtags=False)["text"]
+        options.append(((final + " " + " ".join(tags)).strip())[:MAX_CAPTION])
+    if not options:
+        return {"available": True, "error": "AI returned no caption"}
+    return {"available": True, "text": options[0], "options": options, "by": "ai", "label": "AI-suggested",
+            "model": model, "usd": r.get("usd")}

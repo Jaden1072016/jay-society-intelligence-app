@@ -217,14 +217,14 @@ def _asset(a: MediaAsset, db: Session, full: bool = False) -> dict:
 @router.get("/api/studio/status")
 def studio_status(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
     s = get_settings()
-    from .. import budget
-    ai = db.get(budget.Budget, "anthropic")
+    from .. import ai as ai_layer
+    ai_on, ai_why = ai_layer.available(db)
+    cfg = ai_layer.config(db)
     return {"ffmpeg": media.available(), "processing_enabled": _processing_enabled(db),
             "storage_persistent": s.storage_persistent, "storage_used_bytes": storage.usage_bytes(),
             "upload_max_mb": s.upload_max_mb, "retention_days": s.upload_retention_days,
-            "humanizer_ai": humanizer.ai_available(), "humanizer_model": s.humanizer_model if humanizer.ai_available() else None,
-            "humanizer_cap": ai.monthly_cap if ai else s.humanizer_monthly_calls,
-            "humanizer_used": budget.usage_since(db, "anthropic", budget._month_start(dt.datetime.now(UTC))) if ai else 0,
+            "humanizer_ai": ai_on, "humanizer_ai_reason": ai_why, "humanizer_model": cfg["model"] if ai_on else None,
+            "ai_monthly_usd_cap": cfg["monthly_usd_cap"],
             "publishing": {"actions": sorted(P.ACTIONS), "provider_publishing": False,
                            "note": "Posting is manual: JSI prepares and schedules, you post in the TikTok app."}}
 
