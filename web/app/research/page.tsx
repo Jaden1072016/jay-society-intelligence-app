@@ -353,7 +353,7 @@ function Inspiration() {
             <div className="row">
               <div className="grow">
                 <a href={a.url} target="_blank" rel="noopener noreferrer" className="small">{a.url}</a>
-                <div className="muted small">{fmtWhen(a.created_at)} · {a.status}{a.category ? ` · ${a.category}` : ""}{a.error ? ` · ${a.error}` : ""}</div>
+                <div className="muted small">{fmtWhen(a.created_at)} · {a.status === "queued" ? "queued (runs when research credits allow)" : a.status}{a.category ? ` · ${a.category}` : ""}{a.queued_by === "system" ? " · test run" : ""}{a.ai ? " · AI read" : ""}{a.error ? ` · ${a.error}` : ""}</div>
               </div>
               {a.status === "ok" && (
                 <button className="btn small" onClick={async () => setOpen(open?.id === a.id ? null : await api(`/api/inspiration/${a.id}`))}>
@@ -363,6 +363,24 @@ function Inspiration() {
             </div>
             {open?.id === a.id && (
               <div className="why">
+                {open.ai && (
+                  <div className="ai-read" style={{ marginBottom: 12 }}>
+                    <p className="small"><Label kind="ai-suggested" /> What it means for Jay Society</p>
+                    <p><b>Why it works:</b> {(open.ai.why_it_works || []).join("; ")}</p>
+                    <p><b>Mechanism:</b> {open.ai.mechanism}</p>
+                    {open.ai.cultural_context && open.ai.cultural_context !== "none" && <p><b>Context:</b> {open.ai.cultural_context}</p>}
+                    <p><b>Fit for your viewer:</b> {Math.round((open.ai.viewer_fit || 0) * 100)}% · {open.ai.fit_reason}</p>
+                    {open.ai.adaptation && (
+                      <>
+                        <p><b>Your version:</b> {open.ai.adaptation.title}. {open.ai.adaptation.record}</p>
+                        {open.ai.adaptation.hook && <p><b>Hook:</b> {open.ai.adaptation.hook}</p>}
+                        {open.ai.adaptation.scenes?.length > 0 && <ol className="steps-list small">{open.ai.adaptation.scenes.map((x: string, k: number) => <li key={k}>{x}</li>)}</ol>}
+                        {open.ai.adaptation.differs && <p className="small"><b>How it differs:</b> {open.ai.adaptation.differs}</p>}
+                      </>
+                    )}
+                    {open.ai.do_not_copy?.length > 0 && <p className="muted small">Don&apos;t copy: {open.ai.do_not_copy.join("; ")}</p>}
+                  </div>
+                )}
                 <p className="small"><Label kind="ai-suggested" /> vidIQ&apos;s breakdown</p>
                 <div className="pre small">{open.text}</div>
                 {open.summary?.comparables?.length > 0 && (

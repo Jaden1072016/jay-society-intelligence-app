@@ -34,6 +34,10 @@ type Details = {
   target?: Target | null; beats?: string[]; differs?: string | null; feedback_applied?: string[];
   post_time?: { slot_et: string; label: string; confidence: string; why: string[] } | null;
   source?: "ai" | "library"; source_label?: string; trial?: boolean;
+  ai_read?: {
+    angle: string; cultural_context: string; humor_mechanism: string; viewer_note: string; caption_options: string[];
+    sensitivity: string; seo_flags: { tag?: string; keyword?: string; why: string }[]; applied: boolean;
+  };
 };
 type Target = {
   url: string; handle: string; views: number; outlier_score: number; age_days: number; kind: string; subject: string;
@@ -148,6 +152,7 @@ function Brief({ i }: { i: Idea }) {
           <ul className="ticks">{b.beats.map((x, k) => <li key={k}>{x}</li>)}</ul>
         </div>
       )}
+      {b.ai_read && <AIRead r={b.ai_read} />}
       <div className="brief-sec">
         <h4>Why it fits Jay Society</h4>
         <ul className="ticks">{b.why_fit.map((w, k) => <li key={k}>{w}</li>)}</ul>
@@ -228,6 +233,31 @@ function Brief({ i }: { i: Idea }) {
     </div>
   );
 }
+function AIRead({ r }: { r: NonNullable<Details["ai_read"]> }) {
+  const none = (x: string) => !x || x.trim().toLowerCase() === "none";
+  return (
+    <div className="brief-sec ai-read">
+      <h4>AI read <Label kind="ai-suggested" /></h4>
+      <p><b>How to play it:</b> {r.angle}</p>
+      <p><b>Why it&apos;s funny:</b> {r.humor_mechanism}</p>
+      {!none(r.cultural_context) && <p><b>Context viewers need:</b> {r.cultural_context}</p>}
+      <p><b>Ideal viewer:</b> {r.viewer_note}</p>
+      {!none(r.sensitivity) && <p className="down small"><b>Careful:</b> {r.sensitivity}</p>}
+      {r.caption_options?.length > 0 && (
+        <ul className="list compact small">
+          {r.caption_options.map((c, k) => <li key={k} className="row"><span className="grow">{c}</span><CopyButton text={c} /></li>)}
+        </ul>
+      )}
+      {r.seo_flags?.length > 0 && (
+        <p className="muted small">
+          {r.applied ? "Removed" : "Would remove"}: {r.seo_flags.map((f) => `${f.tag || f.keyword} (${f.why})`).join("; ")}
+          {!r.applied && " · compare mode: shown, not applied yet"}
+        </p>
+      )}
+    </div>
+  );
+}
+
 const KIND: Record<string, string> = {
   search_trend: "Search trend", sound: "Sound", creator_format: "Creator format", own_winner: "Your winner", breakout_format: "Breakout format",
 };
@@ -261,9 +291,11 @@ export default function TodayPage() {
   const [err, setErr] = useState<unknown>(null);
   const [open, setOpen] = useState<number | null>(null);
   const [showDismissed, setShowDismissed] = useState(false);
+  const [storageMsg, setStorageMsg] = useState<string | null>(null);
   const load = useCallback(() => api<Today>("/api/today").then(setD).catch(setErr), []);
   useEffect(() => {
     load();
+    api<any>("/api/studio/status").then((s) => setStorageMsg(s.storage?.level !== "ok" ? s.storage?.message : null)).catch(() => {});
   }, [load]);
 
   async function makeIt(i: Idea) {
@@ -298,6 +330,7 @@ export default function TodayPage() {
         <h1>Today&apos;s plan</h1>
       </div>
       <ErrorNote error={err} />
+      {storageMsg && <div className="note"><a href="/studio">{storageMsg}</a></div>}
       {!d && !err && <Loading />}
       {d && (
         <>

@@ -8,9 +8,11 @@ export default function Lab() {
   const [d, setD] = useState<any>(null);
   const [err, setErr] = useState<unknown>(null);
   const [form, setForm] = useState(false);
+  const [aiLab, setAiLab] = useState<Record<string, any>>({});
   const load = () => api("/api/lab").then(setD).catch(setErr);
   useEffect(() => {
     load();
+    api<any>("/api/ai").then((a) => setAiLab(Object.fromEntries((a.insights?.lab?.data?.experiments || []).map((x: any) => [x.key, x])))).catch(() => {});
   }, []);
   return (
     <Shell title="Algorithm lab">
@@ -24,7 +26,7 @@ export default function Lab() {
         <div className="split">
           <div>
             {!d.experiments.length && <Empty title="No experiments" />}
-            {d.experiments.map((e: any) => <Experiment key={e.id} e={e} onChange={load} />)}
+            {d.experiments.map((e: any) => <Experiment key={e.id} e={e} onChange={load} ai={aiLab[e.key]} />)}
             {!form ? <button className="btn ghost" onClick={() => setForm(true)}>New posting-time experiment</button> : <NewExperiment onDone={() => { setForm(false); load(); }} />}
           </div>
           <div>
@@ -62,7 +64,7 @@ function normPct(v: number | null) {
   return v > 1 ? v / 100 : v;
 }
 
-function Experiment({ e, onChange }: { e: any; onChange: () => void }) {
+function Experiment({ e, onChange, ai }: { e: any; onChange: () => void; ai?: any }) {
   const r = e.result || {};
   return (
     <Card>
@@ -71,6 +73,12 @@ function Experiment({ e, onChange }: { e: any; onChange: () => void }) {
         <span className={"badge " + (r.winner ? "ok" : "")}>{r.verdict || "not evaluated"}</span>
       </div>
       <p className="small muted">{e.hypothesis}</p>
+      {ai && (
+        <div className="ai-read small">
+          <Label kind="ai-suggested" /> {ai.reading}{ai.next_step ? <div className="muted">Next: {ai.next_step}</div> : null}
+          {ai.corrected && <div className="muted">Corrected to match the statistics.</div>}
+        </div>
+      )}
       <table className="breakdown">
         <thead><tr><th>Group</th><th>Posts</th><th>Median index</th><th>Completion</th></tr></thead>
         <tbody>

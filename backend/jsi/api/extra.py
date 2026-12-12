@@ -231,6 +231,13 @@ def studio_status(owner: Owner = Depends(require_owner), db: Session = Depends(g
                            "note": "Posting is manual: JSI prepares and schedules, you post in the TikTok app."}}
 
 
+@router.get("/api/studio/selftest")
+def studio_selftest(owner: Owner = Depends(require_owner)):
+    """Last production self-test (real footage through upload, clips, render, check, approval, schedule)."""
+    from .. import selftest
+    return selftest.latest() or {}
+
+
 @router.put("/api/studio/uploads")
 async def upload(request: Request, filename: str, category: str | None = None, owner: Owner = Depends(require_owner)):
     s = get_settings()

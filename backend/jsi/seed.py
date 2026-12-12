@@ -270,6 +270,15 @@ def queue_inspiration_test(db: Session) -> int:
     return 1
 
 
+def set_setting(db: Session, key: str, value) -> None:
+    row = db.get(Setting, key)
+    if row is None:
+        db.add(Setting(key=key, value=value))
+    else:
+        row.value = value
+    db.flush()
+
+
 def get_setting(db: Session, key: str):
     row = db.get(Setting, key)
     return row.value if row is not None else DEFAULTS.get(key)

@@ -46,9 +46,12 @@ function StatusCard({ st, reload }: { st: any; reload: () => void }) {
             try { await api("/api/settings/media_processing_enabled", { method: "PUT", body: !st.processing_enabled }); reload(); } catch (e) { setErr(e); }
           }}>{st.processing_enabled ? "Turn off" : "Turn on"}</button>
         </li>
-        <li className="row">
-          <span className="grow">Storage</span>
-          {st.storage_persistent ? <span className="badge ok">kept {st.retention_days} days</span> : <span className="badge warn">temporary</span>}
+        <li>
+          <div className="row">
+            <span className="grow">Storage</span>
+            {st.storage_persistent ? <span className="badge ok">persistent</span> : <span className="badge warn">temporary</span>}
+          </div>
+          {st.storage && <StorageBar s={st.storage} />}
         </li>
         <li className="row">
           <span className="grow">Humanizer</span>
@@ -60,10 +63,23 @@ function StatusCard({ st, reload }: { st: any; reload: () => void }) {
         </li>
       </ul>
       {!st.storage_persistent && (
-        <p className="note small">Uploads are stored on the app&apos;s temporary disk and disappear when the app restarts or sleeps. A small Railway volume (about $0.25/GB per month) keeps them for {st.retention_days} days. It needs your approval.</p>
+        <p className="note small">Uploads are on the app&apos;s temporary disk and disappear when the app restarts. The 5 GB volume keeps them once it is mounted.</p>
       )}
+      <SelfTest />
+      <p className="muted small">Originals, approved videos and finished exports are kept. Only scratch files and renders you replaced (after 3 days) are cleaned up automatically; originals are never deleted automatically.</p>
       <ErrorNote error={err} />
     </Card>
+  );
+}
+
+export function StorageBar({ s }: { s: any }) {
+  const gb = (b: number) => (b / 1024 ** 3).toFixed(b < 1024 ** 3 ? 2 : 1);
+  return (
+    <div className="small">
+      <div className="meter" aria-label="Storage used"><span className={s.level === "ok" ? "" : s.level} style={{ width: `${Math.min(100, s.pct * 100)}%` }} /></div>
+      <span className="muted">{gb(s.used_bytes)} GB used of {gb(s.capacity_bytes)} GB · {gb(s.free_bytes)} GB free</span>
+      {s.message && <div className={s.level === "full" ? "error" : "note"}>{s.message}</div>}
+    </div>
   );
 }
 
@@ -389,6 +405,7 @@ function PackageView({ id, onBack }: { id: number; onBack: () => void }) {
             <p className="muted small">JSI never posts for you. Approval is tied to this exact video, caption, hashtags, sound and time; editing any of them asks for approval again.</p>
             {p.state !== "archived" && <button className="btn small ghost danger" onClick={() => confirm("Archive this package?") && act("arch", () => api(`/api/studio/packages/${id}/archive`, { method: "POST" })).then(onBack)}>Archive</button>}
           </Card>
+          <Precheck id={id} pre={r.precheck} aiOn={!!st?.humanizer_ai} onDone={load} />
           <Card>
             <h3>Research behind this package</h3>
             {r.timing?.best_window_et && <p className="small">Best window {r.timing.best_window_et} ET (activity hours read as {r.timing.basis}).</p>}
@@ -411,5 +428,64 @@ function PackageView({ id, onBack }: { id: number; onBack: () => void }) {
         </div>
       </div>
     </>
+  );
+}
+
+function Precheck({ id, pre, aiOn, onDone }: { id: number; pre: any; aiOn: boolean; onDone: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
+  const VERDICT: Record<string, string> = { ready: "Ready to post", small_fixes: "Small fixes first", rework: "Needs rework" };
+  return (
+    <Card>
+      <h3>Check before posting</h3>
+      <p className="muted small">Measured checks (framing, length, loudness, pauses, caption, hashtags) {aiOn ? "plus an AI review of 4 frames, the caption and the hashtags" : "(AI review is off)"}.</p>
+      <button className="btn" disabled={busy} onClick={async () => {
+        setBusy(true); setErr(null);
+        try { await api(`/api/studio/packages/${id}/precheck`, { method: "POST" }); onDone(); } catch (e) { setErr(e); } finally { setBusy(false); }
+      }}>{busy ? "Checking…" : pre ? "Check again" : "Run check"}</button>
+      <ErrorNote error={err} />
+      {pre && (
+        <>
+          <ul className="list compact small">
+            {pre.checks.map((c: any) => (
+              <li key={c.check} className="row"><span className="grow">{c.check} <Label kind="measured" /></span><span className="muted">{c.value}</span><span className={c.ok ? "up" : "down"}>{c.ok ? "ok" : "fix"}</span></li>
+            ))}
+          </ul>
+          {pre.ai && (
+            <div className="ai-read">
+              <p><b>{VERDICT[pre.ai.verdict] || pre.ai.verdict}</b> <Label kind="ai-suggested" /> <span className="muted small">hook {pre.ai.hook_strength}/10 · {pre.ai.frames} frames seen</span></p>
+              <p className="small"><b>Hook:</b> {pre.ai.hook_read}</p>
+              <p className="small"><b>Clarity:</b> {pre.ai.clarity}</p>
+              <p className="small"><b>Ideal viewer:</b> {pre.ai.viewer_fit}</p>
+              <p className="small"><b>Caption:</b> {pre.ai.caption_feedback}</p>
+              <p className="small"><b>Hashtags:</b> {pre.ai.hashtag_feedback}</p>
+              {pre.ai.fixes?.length > 0 && <ol className="steps-list small">{pre.ai.fixes.map((f: string, k: number) => <li key={k}>{f}</li>)}</ol>}
+            </div>
+          )}
+          {pre.ai_error && <p className="muted small">{pre.ai_error}</p>}
+          <p className="muted small">Checked {fmtWhen(pre.at)}</p>
+        </>
+      )}
+    </Card>
+  );
+}
+
+function SelfTest() {
+  const [t, setT] = useState<any>(null);
+  useEffect(() => { api("/api/studio/selftest").then(setT).catch(() => {}); }, []);
+  if (!t?.steps) return null;
+  const per = t.persistence;
+  return (
+    <details className="small">
+      <summary>Last self-test: {t.ok ? <span className="up">passed</span> : <span className="down">failed</span>} {fmtWhen(t.at)}</summary>
+      {t.footage && <p className="muted">Footage: <a href={t.footage.page} target="_blank" rel="noopener noreferrer">{t.footage.title}</a> ({t.footage.license}, {t.footage.duration} s)</p>}
+      <ul className="list compact">
+        {Object.entries(t.steps as Record<string, any>).map(([k, v]) => (
+          <li key={k} className="row"><span className="grow">{k.replaceAll("_", " ")}</span><span className={v.ok ? "up" : "down"}>{v.ok ? "ok" : "failed"}</span></li>
+        ))}
+        {per && <li className="row"><span className="grow">files from the previous run still stored</span><span className={per.all_kept ? "up" : "down"}>{per.all_kept ? "yes" : "no"}</span></li>}
+      </ul>
+      <p className="muted">A test package marked “not for posting”, archived at the end. Nothing is sent to TikTok.</p>
+    </details>
   );
 }

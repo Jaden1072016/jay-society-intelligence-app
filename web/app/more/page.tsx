@@ -106,6 +106,12 @@ export default function More() {
           </Card>
 
           <Card>
+            <h3>AI</h3>
+            <p className="small">Spend, mode, reviews and limits for the AI layer ($2/month cap).</p>
+            <a className="btn" href="/ai">Open AI</a>
+          </Card>
+
+          <Card>
             <h3>vidIQ credits</h3>
             {!c.vidiq.configured ? (
               <p>Add VIDIQ_API_KEY in Railway (service Variables) to enable creator research.</p>

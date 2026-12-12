@@ -517,7 +517,7 @@ async def interpret_lab(db_factory) -> dict:
         has_winner = bool((e["result"] or {}).get("winner"))
         if x["claims_winner"] != has_winner:  # the statistics decide; a contradicting reading is replaced
             corrected += 1
-            x = {"key": x["key"], "claims_winner": has_winner, "next_step": x["next_step"],
+            x = {"key": x["key"], "claims_winner": has_winner, "next_step": x["next_step"], "corrected": True,
                  "reading": f"{(e['result'] or {}).get('verdict')} (the AI reading contradicted the statistics and was not used)"}
         out.append(x)
     _save_insight(db_factory, "lab", {"experiments": out, "corrected": corrected, "label": "AI-suggested"}, ih, r.get("usd"))

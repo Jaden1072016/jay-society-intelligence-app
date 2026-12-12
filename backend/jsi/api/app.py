@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import datetime as dt
 import json
 import re
@@ -49,7 +50,13 @@ def _media_maintenance() -> None:
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
     asyncio.get_running_loop().run_in_executor(None, _media_maintenance)
+    task = None
+    if os.environ.get("STUDIO_SELFTEST") == "1":
+        from .. import selftest
+        task = asyncio.create_task(selftest.maybe_run_on_boot())
     yield
+    if task and not task.done():
+        task.cancel()
 
 
 app = FastAPI(title="Jay Society Intelligence", version=__version__, docs_url=None, redoc_url=None, openapi_url=None,
