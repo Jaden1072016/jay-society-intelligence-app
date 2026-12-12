@@ -45,6 +45,7 @@ PLAN_DEFAULTS = {
     "topic_results": 20,        # results per research call (same price as 5)
     "topic_outlier_min": 3.0,
     "contrast_per_week": 1,     # breakout-vs-ordinary comparisons (5 credits each)
+    "influencer_every_days": 7,  # influencer intelligence: one watchlist creator's latest videos (5 credits)
 }
 # Follower ceilings rotated per category so each tier gets researched: <100K, <25K, <5K.
 TIERS = [100_000, 25_000, 5_000]
@@ -290,9 +291,9 @@ async def run_daily(p: McpProvider) -> dict:
                                                                          Creator.handle_status == "unverified"))]
         unswept_unverified = [c.handle for c in db.scalars(select(Creator).where(
             Creator.active.is_(True), Creator.handle_status == "unverified", Creator.last_swept_at.is_(None)))]
-        due_sweep = [c.handle for c in db.scalars(select(Creator).where(
-            Creator.active.is_(True), Creator.handle_status == "verified").order_by(Creator.last_swept_at.asc().nulls_first()))
-            if not c.last_swept_at or at - c.last_swept_at > dt.timedelta(days=cfg["sweep_every_days"])]
+        influencer_due = [c.handle for c in db.scalars(select(Creator).where(
+            Creator.active.is_(True), Creator.handle_status == "verified", Creator.role == "inspiration")
+            .order_by(Creator.last_collected_at.asc().nulls_first(), Creator.id))]
     log("research", "credit plan", today_auto=plan["today_auto"], verify_budget=plan["verify_budget"],
         days_left=plan["days_left"], pool=plan["auto_pool"])
     done: list[dict] = []
@@ -302,10 +303,10 @@ async def run_daily(p: McpProvider) -> dict:
                 "done": [], "note": "vidIQ paid calls are disabled in settings"}
     try:
         allowance = plan["today_auto"]
-        prio = {k: (int(cats_cfg[k].get("priority", 2))) for k in cats}
         topics = st.get("topics", {})
-        # 1. category research: never-researched first (by owner priority), then the stalest
-        order = sorted(cats, key=lambda c: (c in topics, prio[c], topics.get(c, "")))
+        # 1. category research by the owner's research weights: never-researched categories first (highest weight
+        #    first), then whichever category is furthest behind its share of research calls
+        order = topic_order(cats_cfg, st)
         for c in order:
             if allowance < CALL:
                 break
@@ -313,6 +314,10 @@ async def run_daily(p: McpProvider) -> dict:
             if last and at - last < dt.timedelta(days=cfg["topic_every_days"]):
                 continue
             done.append({"task": "topic", **(await topic_research(p, c, at, cfg=cfg))})
+            with session_scope() as db:
+                st2 = _state(db)
+                st2.setdefault("topic_calls", {})[c] = int(st2.get("topic_calls", {}).get(c, 0)) + 1
+                _save_state(db, st2)
             allowance -= CALL
             spent += CALL
         # 2. breakout vs ordinary posts for the strongest small-creator breakout (weekly)
@@ -322,12 +327,14 @@ async def run_daily(p: McpProvider) -> dict:
                 done.append({"task": "contrast", **(await contrast(p, target, at))})
                 allowance -= CALL
                 spent += CALL
-        # 3. watchlist sweep (one call covers 10 creators)
-        if due_sweep and allowance >= CALL:
-            r = await sweep(p, due_sweep[:10], at)
+        # 3. influencer intelligence: one watchlist creator's own latest videos (the old creatorHandles sweep
+        #    returned no videos for big creators, so it is no longer used for this)
+        last_inf = _iso_dt(st.get("influencer_at"))
+        if influencer_due and allowance >= CALL and (
+                not last_inf or at - last_inf >= dt.timedelta(days=int(cfg.get("influencer_every_days", 7)))):
+            done.append({"task": "influencer_study", **(await influencer_study(p, influencer_due[0], at))})
             allowance -= CALL
             spent += CALL
-            done.append({"task": "watchlist_sweep", **{k: v for k, v in r.items() if k != "confirmed"}})
         # 4. handle checks with whatever is left
         if unswept_unverified and allowance >= CALL:
             r = await sweep(p, unswept_unverified[:10], at)
@@ -344,9 +351,49 @@ async def run_daily(p: McpProvider) -> dict:
     except ToolRefused as e:
         done.append({"task": "stopped", "reason": str(e)[:200]})
     log("research", "done", spent_estimate=spent, tasks=[d.get("task") for d in done],
-        unverified=len(unverified), due_sweep=len(due_sweep))
+        unverified=len(unverified), influencer_queue=len(influencer_due))
     return {"plan": {k: plan[k] for k in ("today_auto", "verify_budget", "days_left", "auto_pool", "reserve")},
             "done": done, "spent_estimate": spent}
+
+
+def topic_order(cats_cfg: dict, st: dict) -> list[str]:
+    """Research order from the owner's weights (research effort, not posting quotas). Categories with weight 0 are
+    not researched. Never-researched categories go first, highest weight first; after that, the category with the
+    fewest research calls relative to its weight."""
+    topics, calls = st.get("topics", {}), st.get("topic_calls", {})
+    w = {k: float(c.get("research_weight", 5)) for k, c in cats_cfg.items()}
+    live = [k for k in cats_cfg if w[k] > 0]
+    def key(c):
+        n = int(calls.get(c, 1 if c in topics else 0))
+        return (c in topics, n / w[c], -w[c], topics.get(c, ""))
+    return sorted(live, key=key)
+
+
+async def influencer_study(p: McpProvider, handle: str, at: dt.datetime | None = None) -> dict:
+    """Influencer intelligence: one watchlist creator's latest ~10 videos (5 credits). Stored as that creator's video
+    history; the radar uses it as context (recurring formats, what beat their own median), never as a target."""
+    at = at or now()
+    o = await p.call("vidiq_tiktok_profile_videos", {"handle": handle})
+    vids = NV.profile_video_rows(o.result.data if o.result.data is not None else _out_text(o)) if o.result.ok else []
+    with session_scope() as db:
+        for v in vids:
+            if not v.get("video_id"):
+                continue
+            db.add(CompetitorVideoSnapshot(creator_handle=handle, video_id=str(v["video_id"]), observed_at=at,
+                                           posted_at=v.get("posted_at"), views=v.get("views"), likes=v.get("likes"),
+                                           comments=v.get("comments"), shares=v.get("shares"), saves=v.get("saves"),
+                                           duration_s=v.get("duration_s"), caption=v.get("caption"), url=v.get("url"),
+                                           provider="vidiq_profile", source_call_id=o.call_id))
+        c = db.scalar(select(Creator).where(Creator.handle == handle))
+        if c is not None:
+            c.last_swept_at = at
+            if vids:
+                c.last_collected_at = at
+        st = _state(db)
+        st["influencer_at"] = at.isoformat()
+        _save_state(db, st)
+    log("research", "influencer", handle=handle, videos=len(vids), status=o.result.status)
+    return {"handle": handle, "videos": len(vids), "status": o.result.status}
 
 
 # ------------------------------------------------------------------------------- breakout vs ordinary

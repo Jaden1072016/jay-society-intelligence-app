@@ -30,11 +30,15 @@ const LABEL_TEXT: Record<string, string> = {
   missing: "No data",
   "ai-suggested": "AI-suggested",
   template: "Template",
+  inferred: "Inferred",
+  unknown: "Unknown",
+  "culture signal": "Culture signal",
+  "influencer context": "Influencer context",
 };
 
 export function Label({ kind }: { kind: string }) {
   const k = (kind || "").toLowerCase();
-  return <span className={"label label-" + k}>{LABEL_TEXT[k] || kind}</span>;
+  return <span className={"label label-" + k.replace(/\s+/g, "-")}>{LABEL_TEXT[k] || kind}</span>;
 }
 
 export function Confidence({ level }: { level: string }) {

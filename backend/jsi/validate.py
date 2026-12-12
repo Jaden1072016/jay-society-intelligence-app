@@ -5,9 +5,11 @@ import re
 
 PLAN_LIMITS = {"reserve_credits": (0, 200), "release_days": (0, 7), "sweep_every_days": (1, 60), "topic_every_days": (1, 30),
                "bootstrap_credits": (0, 100), "verify_per_day": (0, 4), "topic_results": (5, 100),
-               "topic_outlier_min": (1.0, 50.0), "contrast_per_week": (0, 3)}
+               "topic_outlier_min": (1.0, 50.0), "contrast_per_week": (0, 3),
+               "influencer_every_days": (1, 60)}
 LEGACY_PLAN = {"reserve_share", "topic_followers_max"}  # retired fields, dropped on save
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
+PREF_LIMITS = {"max_ideas": (1, 10), "max_gaming_ideas": (0, 10), "min_originality": (0.0, 1.0), "min_score": (0, 100)}
 GENDERS = {"mixed", "mostly male", "mostly female"}
 
 
@@ -69,6 +71,14 @@ def profile(value):
     out["interests"] = _terms(value.get("interests", []), "interests", 30, required=True)
     out["exclude_terms"] = _terms(value.get("exclude_terms", []), "exclude_terms", 120)
     out["sensitive_terms"] = _terms(value.get("sensitive_terms", []), "sensitive_terms", 120)
+    out["known_creators"] = _terms(value.get("known_creators", []), "known_creators", 150)
+    prefs = value.get("content_preferences") or {}
+    if not isinstance(prefs, dict):
+        raise Invalid("content_preferences must be an object")
+    unknown = set(prefs) - set(PREF_LIMITS)
+    if unknown:
+        raise Invalid(f"Unknown content preference: {sorted(unknown)[0]}")
+    out["content_preferences"] = {k: _num(v, *PREF_LIMITS[k], k) for k, v in prefs.items()}
     if value.get("growth_goal", "new_audience") not in ("new_audience", "current_followers", "both"):
         raise Invalid("growth_goal must be new_audience, current_followers or both")
     return out
@@ -104,6 +114,7 @@ def categories(value):
         item["priority"] = int(_num(c.get("priority", 2), 1, 3, f"{key}.priority"))
         item["feasibility"] = _num(c.get("feasibility", 0.7), 0.0, 1.0, f"{key}.feasibility")
         item["enabled"] = bool(c.get("enabled", True))
+        item["research_weight"] = _num(c.get("research_weight", 5), 0, 100, f"{key}.research_weight")
         enabled += item["enabled"]
         out[key] = item
     if not enabled:

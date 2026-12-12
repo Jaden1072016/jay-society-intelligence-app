@@ -18,12 +18,18 @@ type Idea = {
 type Inspiration = {
   url: string | null; handle: string; followers: number | null; views: number | null; outlier_score: number | null;
   creator_median: number | null; duration_s: number | null; posted_at: string | null; concept: string | null;
+  type?: string; engine?: string;
 };
+type Signal = { text: string; label: string; url?: string; examples?: string[] };
 type Details = {
   concept: string; template?: string | null; category_label: string; why_fit: string[]; opportunity: string;
   instructions: string[]; duration: string | null; caption: string; caption_label: string; pattern?: boolean;
   freshness: { newest_breakout_posted?: string | null; newest_age_days?: number | null; researched_at?: string | null };
   inspiration: Inspiration[];
+  record?: string; entertainment?: string; why_audience?: string; why_return?: string; hook?: string;
+  trend_evidence?: Signal[]; influencer_patterns?: Signal[];
+  keywords?: { keyword: string; label: string; source: string }[];
+  seo_removed?: { tag?: string; keyword?: string; why: string }[];
 };
 type Comparable = {
   video_id: string; handle: string; url: string | null; views: number | null; outlier_score: number | null;
@@ -42,9 +48,12 @@ type Today = {
 
 const COMP_NAMES: Record<string, string> = {
   trend_momentum: "Trend momentum", creator_breakout: "Creator breakout", audience_relevance: "Audience fit",
-  own_history: "Your history", competition: "Room to win", feasibility: "Easy to make",
-  breakout_strength: "Breakout strength", fit: "Brand + viewer fit", recency: "Recency", replicability: "Easy to make",
+  own_history: "Your history", competition: "Room to win",
+  fit: "Brand + viewer fit", recency: "Recency", replicability: "Replicable by a small creator",
   small_creator: "Small-creator signal", evidence: "Evidence",
+  brand_relevance: "Brand relevance", viewer_alignment: "Ideal-viewer alignment", originality: "Originality",
+  personality: "Personality-driven", breakout_strength: "Breakout strength",
+  evidence_quality: "Evidence quality", feasibility: "Production feasibility", follower_conversion: "Follower conversion (estimate)",
 };
 
 function ago(iso?: string | null) {
@@ -68,6 +77,7 @@ function Inspirations({ items }: { items: Inspiration[] }) {
               {fmtNum(c.followers)} followers · {fmtNum(c.views)} views vs {fmtNum(c.creator_median)} usual
               {c.duration_s ? ` · ${Math.round(c.duration_s)}s` : ""}{c.posted_at ? ` · ${ago(c.posted_at)}` : ""}
             </span>
+            {c.type && <div className="small"><span className="chip ok">{c.type}</span></div>}
             {c.concept && <div className="small clamp">{c.concept}</div>}
           </div>
           {c.url && <a href={c.url} target="_blank" rel="noopener noreferrer">Watch</a>}
@@ -77,20 +87,58 @@ function Inspirations({ items }: { items: Inspiration[] }) {
   );
 }
 
+function Signals({ items }: { items?: Signal[] }) {
+  if (!items?.length) return null;
+  return (
+    <ul className="ticks">
+      {items.map((t, k) => (
+        <li key={k}>
+          <Label kind={t.label} /> {t.text}
+          {t.url && <> <a href={t.url} target="_blank" rel="noopener noreferrer">open</a></>}
+          {(t.examples || []).slice(0, 2).map((u, j) => (
+            <span key={j}> <a href={u} target="_blank" rel="noopener noreferrer">example {j + 1}</a></span>
+          ))}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Brief({ i }: { i: Idea }) {
   const b = i.details!;
   const tags = (i.hashtags || []).map((h) => h.tag).join(" ");
+  const v4 = !!b.record;
   return (
     <div className="brief">
+      {v4 && (
+        <div className="brief-sec">
+          <h4>What to record <Label kind="ai-suggested" /></h4>
+          <p>{b.record}</p>
+          {b.entertainment && <p><b>Why it entertains:</b> {b.entertainment}</p>}
+          {b.why_return && <p><b>Why viewers come back:</b> {b.why_return}</p>}
+        </div>
+      )}
       <div className="brief-sec">
         <h4>Why it fits Jay Society</h4>
         <ul className="ticks">{b.why_fit.map((w, k) => <li key={k}>{w}</li>)}</ul>
       </div>
       <div className="brief-sec">
-        <h4>The opportunity <Label kind={i.evidence_level === "researched" ? "measured" : "hypothesis"} /></h4>
+        <h4>{v4 ? "Original creators who prove it" : "The opportunity"} <Label kind={i.evidence_level === "researched" ? "measured" : "hypothesis"} /></h4>
         <p>{b.opportunity}</p>
         <Inspirations items={b.inspiration} />
       </div>
+      {!!b.trend_evidence?.length && (
+        <div className="brief-sec">
+          <h4>Trends that support it</h4>
+          <Signals items={b.trend_evidence} />
+        </div>
+      )}
+      {!!b.influencer_patterns?.length && (
+        <div className="brief-sec">
+          <h4>What the big creators are doing <span className="muted small">(context, not a view target)</span></h4>
+          <Signals items={b.influencer_patterns} />
+        </div>
+      )}
       {i.hook && (
         <div className="brief-sec">
           <h4>Hook (first 3 seconds) <Label kind="ai-suggested" /></h4>
@@ -99,7 +147,7 @@ function Brief({ i }: { i: Idea }) {
       )}
       {!!b.instructions?.length && (
         <div className="brief-sec">
-          <h4>How to record it</h4>
+          <h4>{v4 ? "How to execute it" : "How to record it"}</h4>
           <ol className="steps-list">{b.instructions.map((s, k) => <li key={k}>{s}</li>)}</ol>
         </div>
       )}
@@ -107,8 +155,13 @@ function Brief({ i }: { i: Idea }) {
         {b.duration && (<><dt>Length</dt><dd>{b.duration}</dd></>)}
         <dt>Caption</dt>
         <dd>{b.caption} <CopyButton text={b.caption} /> <span className="muted small">{b.caption_label}</span></dd>
-        {!!i.keywords?.length && (<><dt>Keywords</dt><dd>{i.keywords.join(" · ")} <Label kind="measured" /></dd></>)}
-        {tags && (<><dt>Hashtags</dt><dd>{tags} <CopyButton text={tags} /></dd></>)}
+        {b.keywords?.length ? (
+          <><dt>Keywords</dt><dd>{b.keywords.map((k, j) => <span key={j}>{j ? " · " : ""}{k.keyword} <Label kind={k.label} /></span>)}</dd></>
+        ) : !!i.keywords?.length && (<><dt>Keywords</dt><dd>{i.keywords.join(" · ")} <Label kind="measured" /></dd></>)}
+        {tags && (<><dt>Hashtags</dt><dd>{tags} <CopyButton text={tags} />
+          {!!b.seo_removed?.length && (
+            <div className="muted small">Removed as not about this video: {b.seo_removed.slice(0, 6).map((x) => x.tag || x.keyword).join(", ")}</div>
+          )}</dd></>)}
         {i.sound && (
           <>
             <dt>Sound</dt>
@@ -219,6 +272,15 @@ export default function TodayPage() {
             </Empty>
           )}
 
+          {d.run && d.run.inputs.algorithm === "radar-4" && (
+            <p className="muted small">
+              {d.run.inputs.researched_ideas} idea{d.run.inputs.researched_ideas === 1 ? "" : "s"} backed by original creators ·
+              built {fmtWhen(d.run.built_at)} from {d.run.inputs.engines?.original || 0} original-creator videos
+              ({d.run.inputs.original_creators} creators); {d.run.inputs.engines?.culture || 0} reposted clips, edits and
+              compilations used only as trend context
+              {d.run.inputs.categories_with_original_proof?.length ? ` · proof so far in: ${d.run.inputs.categories_with_original_proof.map((c: string) => d.category_labels[c] || c).join(", ")}` : ""}
+            </p>
+          )}
           {d.run && d.run.inputs.algorithm === "radar-3" && (
             <p className="muted small">
               {d.run.inputs.researched_ideas} researched{d.run.inputs.speculative_ideas ? ` + ${d.run.inputs.speculative_ideas} speculative` : ""} ·
@@ -229,7 +291,7 @@ export default function TodayPage() {
               {d.run.inputs.researched_categories?.length ? ` · researched: ${d.run.inputs.researched_categories.map((c: string) => d.category_labels[c] || c).join(", ")}` : ""}
             </p>
           )}
-          {d.run && d.run.inputs.algorithm === "radar-3" && ideas.length === 0 && (
+          {d.run && ["radar-3", "radar-4"].includes(d.run.inputs.algorithm) && ideas.length === 0 && (
             <Empty title="Nothing passed today's checks">
               No idea met the brand, ideal-viewer and evidence requirements today. Category research continues daily
               within the vidIQ credit plan; ideas appear here once real breakout videos back them.
@@ -250,7 +312,7 @@ export default function TodayPage() {
                   <span className="chip">{d.category_labels[i.category] || i.category}</span>
                   {i.evidence_level === "researched" && (
                     <span className="chip ok" title="Backed by real breakout videos">
-                      Researched{i.details?.pattern ? ` · ${new Set(i.details.inspiration.map((x) => x.handle)).size} creators` : ""}
+                      {i.kind === "original_format" ? "Original creators" : "Researched"}{i.details?.inspiration?.length ? ` · ${new Set(i.details.inspiration.map((x) => x.handle)).size}` : ""}
                     </span>
                   )}
                   {i.evidence_level === "speculative" && (
@@ -334,7 +396,8 @@ export default function TodayPage() {
                       </tbody>
                     </table>
                     <p className="muted small">
-                      Only ideas that pass the brand and ideal-viewer checks are scored. Missing data counts as weak, never as a pass.
+                      Only original-creator formats that pass the brand checks are scored. Unknown dimensions are left out of
+                      the score (shown as n/a) and lower the confidence; ideal-viewer alignment is inferred, never measured.
                     </p>
                   </div>
                 )}

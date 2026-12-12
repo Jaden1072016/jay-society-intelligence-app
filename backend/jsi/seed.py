@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from .models import Creator, Setting
 
-PROFILE_VERSION = 2
+PROFILE_VERSION = 3
 AUDIENCE_PROFILE = {
     "version": PROFILE_VERSION,
     "brand": "Jay Society: personality-driven entertainment. Streaming culture, comedy and conversations, "
@@ -14,26 +14,46 @@ AUDIENCE_PROFILE = {
     "country": "US",
     "language": "en",
     "age_range": [18, 29],
-    "interests": ["streaming culture", "comedy", "gaming", "hip-hop", "R&B", "entertaining conversations", "reactions",
-                  "relatable personality-driven content"],
+    "interests": ["streamer culture", "comedy", "gaming entertainment", "hip-hop", "R&B", "dating humor", "reactions",
+                  "personality-driven entertainment", "entertaining conversations"],
+    # How the ideal viewer is known. vidIQ's per-video audience notes ("Gen Z, US") are an inference about who a video
+    # reaches, not measured demographics; JSI shows them as "inferred" and never as proof.
+    "viewer_basis": "owner-defined",
     "growth_goal": "new_audience",  # optimise for reaching new viewers, not only current followers
     # Topics that are off-brand for this audience. A research result whose description matches one is never recommended.
     "exclude_terms": ["children", "kids", "toddler", "baby", "nail", "makeup", "skincare", "real estate",
                       "stock market", "crypto", "forex", "weather", "hurricane", "politics", "election", "church sermon",
-                      "monkeys and humans", "animal", "pets", "recipe", "knitting", "anime edit"],
+                      "monkeys and humans", "animal", "pets", "recipe", "knitting", "anime edit", "day trading",
+                      "daytrading", "trading", "trades"],
     # Sensitive phrasing the radar should not turn into an idea on its own (owner can edit).
     "sensitive_terms": ["black people", "white people", "race", "racist", "religion", "gay", "trans", "immigrant", "rip", "died",
                         "death", "shooting", "killed in"],
     "note": "Owner-defined target. Measured follower audience differs; both are shown side by side.",
+    # Famous creators the audience follows. A video that is mostly about one of them, posted by someone else, counts as
+    # culture/trend intelligence, not as proof that a small creator's original format works.
+    "known_creators": ["kai cenat", "ishowspeed", "lacy", "n3on", "fousey", "flightreacts", "caseoh", "jynxzi", "ddg",
+                       "plaqueboymax", "cuffem", "jshock", "silky", "adapt", "marlon", "stable ronaldo", "duke dennis",
+                       "rakai", "agent00", "yourrage", "myron gaines", "zoe spencer", "ahna mac", "fanum", "deshae frost",
+                       "jasontheween", "adin ross", "xqc", "druski", "nevaeh", "sneako", "raud", "ray"],
+    "content_preferences": {
+        "max_ideas": 5,            # fewer, better ideas: the radar never pads the list
+        "max_gaming_ideas": 1,     # GTA + stream-highlight ideas combined, so gaming never dominates Today
+        "min_originality": 0.6,    # an idea needs original-creator proof, not reposted clips
+        "min_score": 70,
+    },
 }
 
-CATEGORIES_VERSION = 2
+CATEGORIES_VERSION = 3
+# Starting research weights (share of research effort, not a posting quota). Owner-editable.
+RESEARCH_WEIGHTS = {"videochat": 15, "rizz": 15, "reactions": 15, "relatable": 10, "interviews": 10, "talking": 10,
+                    "dance": 8, "gta": 7, "streaming": 5, "lifestyle": 5}
+LABEL_UPDATES = {"reactions": ("Reactions", "Reactions & commentary"), "streaming": ("Stream highlights", "Original stream highlights")}
 
 
 def _cat(label, query, audience, include, seeds, *, weak=(), needs_text=True, needs_speech=True, priority=2, feasibility=0.7):
     return {"label": label, "research_query": query, "audience": audience, "include_terms": list(include),
             "weak_terms": list(weak), "seeds": list(seeds), "needs_text": needs_text, "needs_speech": needs_speech,
-            "priority": priority, "feasibility": feasibility, "enabled": True}
+            "priority": priority, "feasibility": feasibility, "enabled": True, "research_weight": 5}
 
 
 # key -> label, targeted research query, category-specific audience (they are not all identical), match terms
@@ -60,10 +80,10 @@ CATEGORIES = {
         "Dating and rizz comedy: pickup lines, shooting your shot, flirting, date reactions, funny relationship moments",
         {"ages": [18, 27], "gender": "mixed", "interests": ["dating humor", "comedy"]},
         ["rizz", "flirt", "dating", "pickup line", "pick up line", "shoot my shot", "shooting his shot", "girlfriend",
-         "boyfriend", "crush", "relationship", "first date", "asking her out"],
+         "boyfriend", "crush", "relationship", "first date", "asking her out", "date", "situationship", "talking stage"],
         ["rizz", "dating"], priority=1, feasibility=0.6),
     "reactions": _cat(
-        "Reactions",
+        "Reactions & commentary",
         "Creator reacting on camera to viral clips, music drops or streamer moments: split-screen reaction with funny commentary",
         {"ages": [16, 28], "gender": "mostly male", "interests": ["hip-hop", "streamer culture", "comedy"]},
         ["react", "reaction", "reacting", "reacts", "responds to", "watching"],
@@ -96,9 +116,9 @@ CATEGORIES = {
         ["gta", "grand theft auto", "roleplay", "fivem", "los santos", "vice city", "leonida", "gameplay", "video game"],
         ["gta rp", "gta 6"], needs_text=False, priority=1, feasibility=0.9),
     "streaming": _cat(
-        "Stream highlights",
-        "Funny livestream highlights and streamer clips: Kick and Twitch streamers' viral moments, IRL streams, chat "
-        "reactions, collabs",
+        "Original stream highlights",
+        "Small streamers posting clips of their own livestreams: funny moments with chat, IRL stream moments, "
+        "reactions on their own stream",
         {"ages": [16, 27], "gender": "mostly male", "interests": ["Kick", "Twitch", "streamer culture"]},
         ["stream", "streamer", "livestream", "kick", "twitch", "irl stream", "kai cenat", "ishowspeed", "lacy", "ddg",
          "jasontheween", "plaqueboymax", "duke dennis", "fanum", "flight"],
@@ -112,6 +132,9 @@ CATEGORIES = {
          "behind the scenes"],
         ["day in my life", "fit check"], needs_text=False, needs_speech=False, priority=3, feasibility=0.6),
 }
+
+for _k, _w in RESEARCH_WEIGHTS.items():
+    CATEGORIES[_k]["research_weight"] = _w
 
 # Handles stay unverified until a provider confirms them. Setup check 2026-12-11 (vidIQ): kaicenat,
 # ishowspeed, jasontheween, lacy confirmed; DDG's TikTok is @pontiacmadeddg (not @ddg).
@@ -153,6 +176,47 @@ def _upgrade(db: Session, key: str, version_field: str, version: int, default) -
     return True
 
 
+V2_INTERESTS = ["streaming culture", "comedy", "gaming", "hip-hop", "R&B", "entertaining conversations", "reactions",
+                "relatable personality-driven content"]
+OLD_STREAMING_QUERY = ("Funny livestream highlights and streamer clips: Kick and Twitch streamers' viral moments, IRL streams, "
+                       "chat reactions, collabs")
+
+
+def _merge_v3(db: Session) -> list[str]:
+    """v2 -> v3 without losing owner edits: add new keys, and change a value only if it is still the old default."""
+    done = []
+    row = db.get(Setting, "audience_profile")
+    if row is not None and isinstance(row.value, dict) and (row.value.get("version") or 0) < 3:
+        v = dict(row.value)
+        if v.get("interests") == V2_INTERESTS:
+            v["interests"] = AUDIENCE_PROFILE["interests"]
+        ex = list(v.get("exclude_terms") or [])
+        v["exclude_terms"] = ex + [t for t in ("day trading", "daytrading", "trading", "trades") if t not in ex]
+        for k in ("known_creators", "content_preferences", "viewer_basis"):
+            v.setdefault(k, AUDIENCE_PROFILE[k])
+        v["version"] = 3
+        row.value = v
+        done.append("audience_profile")
+    row = db.get(Setting, "categories")
+    if row is not None and isinstance(row.value, dict) and (row.value.get("_version") or 0) < 3:
+        v = {k: (dict(x) if isinstance(x, dict) else x) for k, x in row.value.items()}
+        for k, c in v.items():
+            if k.startswith("_") or not isinstance(c, dict):
+                continue
+            c.setdefault("research_weight", RESEARCH_WEIGHTS.get(k, 5))
+            if k == "rizz":
+                c["include_terms"] = list(c.get("include_terms") or []) + [
+                    t for t in ("date", "situationship", "talking stage") if t not in (c.get("include_terms") or [])]
+            if k in LABEL_UPDATES and c.get("label") == LABEL_UPDATES[k][0]:
+                c["label"] = LABEL_UPDATES[k][1]
+            if k == "streaming" and c.get("research_query") == OLD_STREAMING_QUERY:
+                c["research_query"] = CATEGORIES["streaming"]["research_query"]
+        v["_version"] = 3
+        row.value = v
+        done.append("categories")
+    return done
+
+
 def run(db: Session) -> dict:
     added = {"settings": 0, "creators": 0, "upgraded": []}
     for k, v in DEFAULTS.items():
@@ -160,10 +224,11 @@ def run(db: Session) -> dict:
             db.add(Setting(key=k, value=v))
             added["settings"] += 1
     db.flush()
-    if _upgrade(db, "audience_profile", "version", PROFILE_VERSION, AUDIENCE_PROFILE):
+    if _upgrade(db, "audience_profile", "version", 2, AUDIENCE_PROFILE):
         added["upgraded"].append("audience_profile")
-    if _upgrade(db, "categories", "_version", CATEGORIES_VERSION, {"_version": CATEGORIES_VERSION, **CATEGORIES}):
+    if _upgrade(db, "categories", "_version", 2, {"_version": CATEGORIES_VERSION, **CATEGORIES}):
         added["upgraded"].append("categories")
+    added["upgraded"] += _merge_v3(db)
     import datetime as dt
     check = dt.datetime(2026, 12, 11, 14, 0, tzinfo=dt.timezone.utc)
     for old, new in HANDLE_CORRECTIONS.items():
@@ -198,4 +263,6 @@ def categories(db: Session, *, include_disabled: bool = False) -> dict:
 
 
 def profile(db: Session) -> dict:
-    return {**AUDIENCE_PROFILE, **(get_setting(db, "audience_profile") or {})}
+    p = {**AUDIENCE_PROFILE, **(get_setting(db, "audience_profile") or {})}
+    p["content_preferences"] = {**AUDIENCE_PROFILE["content_preferences"], **(p.get("content_preferences") or {})}
+    return p

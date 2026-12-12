@@ -181,9 +181,9 @@ def _populate():
                                            posted_at=now - dt.timedelta(days=2)))
 
 
-def test_radar_without_research_returns_only_labelled_speculative_ideas():
-    """No breakout research yet: never fill the radar with trending searches. At most 2 clearly speculative,
-    brand-fit ideas (here GTA RP related searches); general trending items like a Christmas mantel never appear."""
+def test_radar_without_research_returns_no_filler():
+    """No original-creator research yet: the radar shows nothing rather than speculative or trending filler
+    (radar-4: three excellent ideas beat ten weak ones)."""
     from sqlalchemy import select
 
     from jsi import radar
@@ -191,16 +191,11 @@ def test_radar_without_research_returns_only_labelled_speculative_ideas():
     _populate()
     with session_scope() as db:
         res = radar.build(db)
-    assert res["researched"] == 0 and 1 <= res["speculative"] <= 2
+    assert res["researched"] == 0 and res["speculative"] == 0 and res["ideas"] == 0
     with session_scope() as db:
         run = db.scalars(select(RadarRun)).one()
-        assert run.algorithm_version == "radar-3" and run.timing["experiment_slots_et"] == ["16:00", "19:00"]
-        ideas = db.scalars(select(RadarIdea).order_by(RadarIdea.rank)).all()
-        assert all(i.evidence_level == "speculative" and i.confidence == "low" for i in ideas)
-        titles = " ".join(i.title.lower() for i in ideas)
-        assert "christmas" not in titles and "fortnite" not in titles
-        assert ideas[0].category == "gta" and "gta rp" in titles
-        assert "speculative" in ideas[0].details["opportunity"].lower()
+        assert run.algorithm_version == "radar-4" and run.timing["experiment_slots_et"] == ["16:00", "19:00"]
+        assert db.scalars(select(RadarIdea)).all() == []
 
 
 def test_health_report_tolerates_days_without_activity():

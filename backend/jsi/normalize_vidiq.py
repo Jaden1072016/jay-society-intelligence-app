@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from typing import Any
 
 from .normalize import _epoch, _int, _num, _str
@@ -242,11 +243,40 @@ def not_found(text: str) -> bool:
                            text or "", _re.I))
 
 
+_PV_HEAD = re.compile(r"^###\s+(\d{6,30})\s+[—-]+\s+(.+)$", re.M)
+
+
+def profile_videos_md(text: str) -> list[dict]:
+    """vidIQ profile_videos markdown: '### <id> — 2.7M views, 763.9K likes, ..., 94s, posted 2026-12-07', URL, > caption."""
+    out = []
+    heads = list(_PV_HEAD.finditer(text or ""))
+    for i, m in enumerate(heads):
+        body = text[m.end(): heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+        stats = m.group(2)
+        def metric(name):
+            mm = re.search(r"([\d.,]+[KMB]?)\s+" + name, stats)
+            return abbr_num(mm.group(1)) if mm else None
+        dur = re.search(r"(\d+(?:\.\d+)?)s\b", stats)
+        posted = re.search(r"posted (\d{4}-\d{2}-\d{2})", stats)
+        url = re.search(r"https://www\.tiktok\.com/\S+", body)
+        cap = re.search(r'^>\s*"(.*?)"\s*$', body, re.S | re.M)
+        out.append({"video_id": m.group(1), "views": metric("views"), "likes": metric("likes"), "comments": metric("comments"),
+                    "shares": metric("shares"), "saves": metric("saves"),
+                    "duration_s": float(dur.group(1)) if dur else None,
+                    "caption": cap.group(1).strip() if cap else None, "url": url.group(0) if url else None,
+                    "posted_at": dt.datetime.fromisoformat(posted.group(1)).replace(tzinfo=dt.timezone.utc) if posted else None,
+                    "photo": "photo carousel" in stats})
+    return out
+
+
 def profile_video_rows(payload: Any) -> list[dict]:
     """profile_videos: JSON (handled by creator_videos) or markdown with per-video URLs."""
     rows = creator_videos(payload)
     if rows:
         return rows
+    md = profile_videos_md(_text_of(payload))
+    if md:
+        return md
     out = []
     for p in parse_outliers(_text_of(payload)):
         out.append({"video_id": p["video_id"], "views": p.get("views"), "likes": None, "comments": None, "shares": None,

@@ -76,7 +76,8 @@ async def test_run_daily_researches_categories_before_verifying_handles():
     cats_done = [d["category"] for d in res["done"]]
     with session_scope() as db:
         cats = seed.categories(db)
-    assert all(cats[c]["priority"] == 1 for c in cats_done)  # owner's priority-1 categories first
+    # owner's research weights: the three 15% categories first, then a 10% one; gaming (7% / 5%) waits
+    assert set(cats_done[:3]) == {"videochat", "rizz", "reactions"} and cats[cats_done[3]]["research_weight"] == 10
     q = p.calls[0][1]
     assert q["followersMax"] == 100_000 and q["resultsPerPlatform"] == 20 and q["outlierScoreMin"] == 3.0
     assert q["query"] == cats[cats_done[0]]["research_query"] and "Global: false" in q["audienceQuery"]
@@ -85,21 +86,35 @@ async def test_run_daily_researches_categories_before_verifying_handles():
     assert sum(1 for _t, _a in p.calls) * 5 <= 20
 
 
-async def test_run_daily_verifies_handles_once_research_is_fresh():
+async def test_run_daily_studies_one_influencer_once_research_is_fresh():
     with session_scope() as db:
         seed.run(db)
         _balance(db)
         research._save_state(db, {"topics": {k: dt.datetime.now(UTC).isoformat() for k in seed.categories(db)}})
-    sweep_md = OUT.replace("@jasontheween", "@fanum").replace("Twitch-Jasontheween", "x")
-
-    def outlier(args):
-        return sweep_md if args.get("creatorHandles") else OUT
-    p = Fake({"vidiq_instagram_tiktok_outlier_search": outlier, "vidiq_tiktok_profile": PROF})
+    kai = open("tests/fixtures/vidiq_profile_videos_kaicenat.md").read()
+    p = Fake({"vidiq_instagram_tiktok_outlier_search": OUT, "vidiq_tiktok_profile": PROF,
+              "vidiq_tiktok_profile_videos": kai})
     res = await research.run_daily(p)
     tasks = [d["task"] for d in res["done"]]
-    assert tasks == ["watchlist_sweep"]  # 5 credits/day pace: the watchlist sweep comes before handle checks
+    assert tasks[0] == "influencer_study" and res["done"][0]["videos"] == 10
+    assert not any(a.get("creatorHandles") for _t, a in p.calls)  # the empty creatorHandles sweep is retired
+    from jsi.models import CompetitorVideoSnapshot
     with session_scope() as db:
-        assert db.scalar(select(BreakoutPost).where(BreakoutPost.query_key == "watchlist"))
+        rows = db.scalars(select(CompetitorVideoSnapshot).where(CompetitorVideoSnapshot.provider == "vidiq_profile")).all()
+        assert len(rows) == 10 and {r.creator_handle for r in rows} == {res["done"][0]["handle"]}
+        assert max(r.views for r in rows) == 138_200_000
+    # weekly: a second run the same day does not study another creator
+    res2 = await research.run_daily(p)
+    assert "influencer_study" not in [d["task"] for d in res2["done"]]
+
+
+def test_topic_order_follows_research_weights():
+    cats = {k: {"research_weight": w} for k, w in {"a": 15, "b": 5, "c": 10, "d": 0}.items()}
+    assert research.topic_order(cats, {}) == ["a", "c", "b"]  # weight 0 is never researched
+    st = {"topics": {"a": "2026-12-01", "c": "2026-12-01", "b": "2026-12-01"}, "topic_calls": {"a": 3, "c": 1, "b": 1}}
+    assert research.topic_order(cats, st)[0] == "c"  # 1 call per 10% is furthest behind
+    st2 = {"topics": {"a": "2026-12-01"}, "topic_calls": {"a": 1}}
+    assert research.topic_order(cats, st2)[:2] == ["c", "b"]  # never-researched first
 
 
 async def test_topic_tiers_rotate_per_category():
@@ -129,7 +144,7 @@ def _fresh(md: str) -> str:
     return re.sub(r"posted \d{4}-\d{2}-\d{2}", f"posted {day}", md)
 
 
-async def test_radar_researched_ideas_pass_the_gate_and_carry_a_full_brief():
+async def test_radar_ideas_need_original_creator_proof_and_carry_a_full_brief():
     with session_scope() as db:
         seed.run(db)
     p = Fake({"vidiq_instagram_tiktok_outlier_search": _fresh(VC)})
@@ -139,32 +154,37 @@ async def test_radar_researched_ideas_pass_the_gate_and_carry_a_full_brief():
         out = radar.build(db)
         # monkeys-and-humans, random children and nail-auction videos are rejected before ranking
         assert out["rejected"].get("excluded", 0) == 3 and out["eligible_breakouts"] == 5
+        # the Cuffem, Kai and Lacy clips are culture; the hurricane-tagged compilation is faceless: none is proof
+        assert out["engines"] == {"original": 1, "culture": 4}
         ideas = db.scalars(select(RadarIdea).order_by(RadarIdea.rank)).all()
-    assert ideas and all(i.evidence_level == "researched" for i in ideas)
-    assert [i.score for i in ideas] == sorted([i.score for i in ideas], reverse=True)
-    assert max(Counter(i.category for i in ideas).values()) <= 2
-    vc = next(i for i in ideas if i.category == "videochat")
+    assert len(ideas) == 1
+    vc = ideas[0]
+    assert vc.category == "videochat" and vc.evidence_level == "researched" and vc.kind == "original_format"
     d = vc.details
-    for k in ("concept", "why_fit", "opportunity", "instructions", "duration", "caption", "freshness", "inspiration"):
+    for k in ("concept", "record", "instructions", "entertainment", "why_audience", "why_return", "why_fit",
+              "opportunity", "inspiration", "trend_evidence", "hook", "duration", "caption", "hashtags", "keywords"):
         assert d.get(k), k
-    assert d["pattern"] and len({x["handle"] for x in d["inspiration"]}) >= 2
-    assert all(x["url"].startswith("https://www.tiktok.com/@") and x["outlier_score"] >= 3 for x in d["inspiration"])
-    assert "video chat" in d["concept"].lower() and d["concept"].startswith("You")
-    assert any("Monkey / Omegle" in w for w in d["why_fit"])
+    assert [x["handle"] for x in d["inspiration"]] == ["nephew.quin"]  # only the original creator is proof
+    assert all(x["engine"] == "original" for x in d["inspiration"])
+    assert "monkey" in d["concept"].lower()
     assert vc.hook and vc.post_time_et and vc.sound and vc.hashtags[-1]["tag"] == "#jaysociety"
-    assert vc.confidence in ("high", "medium")
+    assert vc.confidence != "high"  # one creator, one video: never high
     assert set(vc.components) == set(radar.WEIGHTS)
+    assert vc.components["viewer_alignment"]["label"] == "inferred" and vc.components["viewer_alignment"]["value"] < 1
+    # SEO: nothing generic, truncated or about someone else
+    tags = [h["tag"] for h in vc.hashtags]
+    assert "#fyp" not in tags and "#funny" not in tags and not any(t.startswith("#str") and t != "#strangers" for t in tags)
 
 
-async def test_radar_skips_research_from_off_brand_topics():
+async def test_radar_does_not_build_ideas_from_compilations_or_reposts():
     with session_scope() as db:
         seed.run(db)
-    only_bad = _fresh(VC).split("**@33intheclip**")[0]  # hurricane-tagged video chat + 3 off-brand videos
+    only_bad = _fresh(VC).split("**@33intheclip**")[0]  # hurricane-tagged video chat compilation + 3 off-brand videos
     p = Fake({"vidiq_instagram_tiktok_outlier_search": only_bad})
     await research.topic_research(p, "videochat")
     with session_scope() as db:
         out = radar.build(db)
-    assert out["researched"] == 1 and out["eligible_breakouts"] == 1  # only the real video-chat compilation survives
+    assert out["eligible_breakouts"] == 1 and out["engines"] == {"culture": 1} and out["researched"] == 0
 
 
 def test_contrast_compares_breakout_with_ordinary_posts():
@@ -203,15 +223,6 @@ def test_short_url_validation():
     assert research.valid_short_url("https://vm.tiktok.com/ZMabc123/")
     assert not research.valid_short_url("https://evil.example.com/@a/video/1")
     assert not research.valid_short_url("javascript:alert(1)")
-
-
-def test_idea_titles_are_rewritten_as_instructions_only_when_safe():
-    from jsi.radar import _you
-    assert _you("A female streamer reacts to a clip of herself playing GTA.") == "You react to a clip of yourself playing GTA."
-    assert _you("A content creator displays a split-screen reaction.") == "You display a split-screen reaction."
-    assert _you("A creator shares a story where he tried to flirt.") == "You share a story where you tried to flirt."
-    # no present-tense verb after the subject: keep the description as written
-    assert _you("A streamer clip showcasing a funny exchange.") == "A streamer clip showcasing a funny exchange."
 
 
 def test_research_audit_logs_cached_research_without_provider_calls(db_session=None):

@@ -1,19 +1,19 @@
-"""Daily Content Radar (radar-3): few, relevant, evidence-backed ideas.
+"""Daily Content Radar (radar-4, Research Intelligence V4): few, original, on-brand ideas.
 
-Pipeline
-  1. Evidence pool: breakout videos found by targeted vidIQ research in the owner's own categories (plus watchlist
-     sweeps), last 30 days, at least 3x the creator's median.
-  2. Mandatory gate (jsi.fit): each video must belong to one of the owner's categories, avoid excluded/sensitive
-     topics and reach the ideal viewer for that category. Nothing is ranked before it passes.
-  3. Group eligible videos into formats (same category, similar template). A format seen from several creators is a
-     pattern; one creator is a single data point.
-  4. Rank formats: breakout strength 30%, brand + viewer fit 25%, recency 15%, how easy it is to make 15%, small-creator
-     signal 10% (format beat fame), own history 5% (the goal is new viewers, so this stays small). Missing data counts
-     as weak, never as a free pass.
-  5. Output up to 7 researched ideas, at most 2 per category. Only if fewer than 3 are researched, add up to 2
-     clearly-labelled speculative ideas (brand-fit search phrases). No filler.
-Every idea carries a full brief: concept, why it fits, inspiration links with metrics, the opportunity, hook,
-recording steps, duration, caption, keywords, hashtags, sound, posting time, confidence and data freshness.
+Three engines, kept apart:
+  * Original Creator Discovery (primary evidence): small creators (<100K followers) whose own original video broke
+    out. Only these videos can prove a format. jsi.classify decides what is original.
+  * Influencer Intelligence: the watchlist's own videos (recurring formats, hooks, collabs). Context for the brief;
+    their absolute views are never presented as a realistic expectation.
+  * Cultural & Trend Intelligence: clip pages, reposted streamer moments, music edits, compilations. They show what
+    the audience is talking about this week and feed the "trends that support it" part of a brief; never proof.
+Every eligible video still passes the brand gate (jsi.fit) first.
+
+An idea = an archetype from the concept library (jsi.concepts) that real original-creator breakouts match. It is
+scored on ten separate dimensions, each labelled measured / estimated / inferred, or left out as unknown (an
+unknown dimension is not counted as high or low; it lowers confidence instead). Diversity rules keep gaming from
+dominating and the list short: at most `max_ideas`, at most `max_gaming_ideas` from GTA + stream highlights, one
+idea per category unless a second one clears the bar on its own. No speculative filler.
 """
 from __future__ import annotations
 
@@ -21,54 +21,38 @@ import datetime as dt
 import math
 import re
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
-from . import fit, intel, seed
+from . import classify, concepts, fit, intel, seed, seo
 from .db import session_scope
 from .models import (
-    AccountDaily, BreakoutPost, HashtagSnapshot, OwnVideoSnapshot, RadarIdea, RadarRun, SearchSnapshot, SoundSnapshot,
+    AccountDaily, BreakoutPost, CompetitorVideoSnapshot, Creator, HashtagSnapshot, OwnVideoSnapshot, RadarIdea, RadarRun,
+    SearchSnapshot, SoundSnapshot,
 )
 
 ET = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
-VERSION = "radar-3"
+VERSION = "radar-4"
 EVIDENCE_DAYS = 30
 MIN_OUTLIER = 3.0
-MAX_IDEAS = 7
+SMALL = 100_000
+GAMING = {"gta", "streaming"}
 PER_CATEGORY = 2
 
-WEIGHTS = {"breakout_strength": 0.30, "fit": 0.25, "recency": 0.15, "replicability": 0.15, "small_creator": 0.10,
-           "own_history": 0.05}
+WEIGHTS = {"brand_relevance": 0.12, "viewer_alignment": 0.12, "originality": 0.12, "personality": 0.14,
+           "replicability": 0.10, "breakout_strength": 0.12, "trend_momentum": 0.06, "evidence_quality": 0.10,
+           "feasibility": 0.04, "follower_conversion": 0.08}
+NAMES = {"brand_relevance": "Brand relevance", "viewer_alignment": "Ideal-viewer alignment", "originality": "Originality",
+         "personality": "Personality-driven", "replicability": "Replicable by a small creator",
+         "breakout_strength": "Breakout strength", "trend_momentum": "Trend momentum", "evidence_quality": "Evidence quality",
+         "feasibility": "Production feasibility", "follower_conversion": "Follower conversion (estimate)"}
 
-# Category-specific production notes (how to record it as Jay Society). Plain guidance, not data.
-PRODUCTION = {
-    "videochat": ["Record the full session: screen capture of the chat plus your face cam, with both audio sources.",
-                  "Clip the single best exchange (setup, then payoff). Cut dead air between lines.",
-                  "Blur or crop anyone who looks under 18 and never show personal info on screen."],
-    "interviews": ["Lead with your best question; ask it the same way to several people and keep the strongest answers.",
-                   "Clip-on or phone mic close to the speaker; street noise kills retention.",
-                   "Get verbal consent on camera before posting anyone."],
-    "rizz": ["Keep it playful and respectful; the joke is the line or the reaction, not the person.",
-             "Show the other person's reaction within the first seconds."],
-    "reactions": ["Split screen: source clip on top, your face below (or picture-in-picture).",
-                  "React out loud in the first second; pause the source on the key moment and add your line.",
-                  "Use short excerpts of the source and add real commentary (fair use risk drops when you transform it)."],
-    "talking": ["Straight to camera, eye-level, one take per beat. Start with the payoff line, then tell the story.",
-                "Captions on: most viewers watch muted at first."],
-    "relatable": ["Act out both sides if needed (outfit or position change per character).",
-                  "Put the situation as on-screen text in the first frame (\"POV: ...\")."],
-    "dance": ["Full-body framing, phone at chest height, good light. Hit the strongest beat in the first second.",
-              "Use the sound inside TikTok so the video is listed under it."],
-    "gta": ["Record gameplay + face cam + voice chat (OBS). Clip the funniest 15-40 seconds.",
-            "Split screen: gameplay on top, your reaction below; add one line of context as text."],
-    "streaming": ["Clip the moment from your stream VOD with chat visible if it adds to the joke.",
-                  "Open on the peak moment, then rewind for context only if needed."],
-    "lifestyle": ["Show the result or the most interesting moment first, then the how.",
-                  "Your personality is the hook: talk to camera between shots."],
-}
+US_WORDS = ("united states", "north america", "american", "usa", "u.s.")
+YOUNG = ("gen z", "genz", "millennial", "young adult", "college", "20s", "18-")
+KIDS = ("children", "kids", "parents", "moms", "preteen", "tween", "13-17")
 
 
 def _short(n) -> str:
@@ -80,60 +64,45 @@ def _short(n) -> str:
     return str(int(n))
 
 
-def _tokens(s: str | None) -> set[str]:
-    stop = {"a", "an", "the", "of", "to", "and", "with", "on", "in", "video", "videos", "clip", "creator", "none"}
-    return {w for w in re.findall(r"[a-z0-9]+", (s or "").lower()) if w not in stop and len(w) > 1}
+def _text(d: dict) -> str:
+    return f"{d.get('concept') or ''} {d.get('template') or ''} {d.get('style') or ''}".lower()
 
 
-_IRREG = {"has": "have", "does": "do", "goes": "go", "is": "are"}
-
-
-def _base_verb(w: str) -> str:
-    lw = w.lower()
-    if lw in _IRREG:
-        return _IRREG[lw]
-    if lw.endswith("ies") and len(lw) > 4:
-        return w[:-3] + "y"
-    if re.search(r"(sh|ch|x|ss|zz|o)es$", lw):
-        return w[:-2]
-    if lw.endswith("s") and not lw.endswith("ss"):
-        return w[:-1]
-    return w
-
-
-_SUBJECT = (r"^(?:A|An|The)\s+(?:(?:popular|young|male|female|content|twitch|kick|tiktok|gaming|small|black|black-owned)\s+)*"
-            r"(?:creator|streamer|player|user|person|man|woman|guy|girl|gamer|host|influencer|comedian|tiktoker)\s+")
-
-
-def _you(concept: str | None) -> str:
-    """vidIQ describes someone else's video ("A creator reacts to..."); turn it into an instruction for you.
-    Only rewrites when the subject is followed by a present-tense verb ("reacts", "shares"); anything else is
-    kept as a description of the inspiration video."""
-    c = (concept or "").strip()
-    m = re.match(_SUBJECT + r"(\w+)(\s+and\s+(\w+))?", c, flags=re.I)
-    if m and re.search(r"[a-z]s$", m.group(1)) and not m.group(1).lower().endswith(("ss", "ous", "us")):
-        verbs = "You " + _base_verb(m.group(1)) + (f" and {_base_verb(m.group(3))}" if m.group(3) else "")
-        c = verbs + c[m.end():]
-        c = re.sub(r"^(You \w+\s+to)\s+and\s+(\w+)", lambda x: f"{x.group(1)} and {_base_verb(x.group(2))}", c)
-        c = re.sub(r"\b(?:himself|herself|themself)\b", "yourself", c)
-        c = re.sub(r"\b(?:his|her|their) own\b", "your own", c)
-        c = re.sub(r"\b(where|when|as|after|while|because|until|so) (?:he|she)\b", r"\1 you", c)
-    return c[:1].upper() + c[1:] if c else c
-
-
-def _cluster(items: list[dict]) -> list[list[dict]]:
-    """Greedy grouping of eligible breakouts by category + similar format (template/style tokens)."""
-    groups: list[tuple[str, set[str], list[dict]]] = []
-    for it in sorted(items, key=lambda x: -(x["d"]["outlier_score"] or 0)):
-        toks = _tokens(f"{it['d'].get('template')} {it['d'].get('style')}")
-        for cat, gtoks, members in groups:
-            if cat == it["cat"] and toks and gtoks and len(toks & gtoks) / len(toks | gtoks) >= 0.34:
-                members.append(it)
-                gtoks |= toks
-                break
-        else:
-            groups.append((it["cat"], set(toks), [it]))
-    return [m for _c, _t, m in groups]
+# ------------------------------------------------------------------------------- dimensions
+def viewer_alignment(cat_cfg: dict, prof: dict, members: list[dict]) -> tuple[float, list[str]]:
+    """Inferred affinity with the owner's ideal viewer. Never measured (we have no demographics for these videos) and
+    never automatically perfect: the category's own audience must overlap the profile, and vidIQ's per-video note
+    ("Gen Z, US") only nudges the value, because it is an inference too."""
+    lo, hi = (prof.get("age_range") or [18, 29])[:2]
+    aud = cat_cfg.get("audience") or {}
+    a_lo, a_hi = (aud.get("ages") or [lo, hi])[:2]
+    overlap = max(0, min(hi, a_hi) - max(lo, a_lo) + 1) / max(1, hi - lo + 1)
+    want = seo.vocab(prof.get("interests") or [])
+    have = aud.get("interests") or []
+    inter = (sum(1 for i in have if seo.vocab(i) & want) / len(have)) if have else 0.5
+    notes, vs = [], []
+    for m in members:
+        a = (m["raw"].get("analysis") or {}).get("audience") or {}
+        if not isinstance(a, dict) or not a:
+            continue
+        reg = (a.get("culture_region") or "").lower()
+        dem = (a.get("demographics") or "").lower()
+        v = 0.5
+        if any(w in reg for w in US_WORDS) or "english" in reg:
+            v += 0.15
+        if any(w in dem for w in YOUNG):
+            v += 0.15
+        if any(w in dem for w in KIDS):
+            v -= 0.3
+        vs.append(v)
+    vid = statistics.mean(vs) if vs else 0.5
+    if vs:
+        notes.append(f"vidIQ infers a US / young-adult audience for {sum(1 for v in vs if v >= 0.75)} of {len(vs)} "
+                     "proof videos (an inference, not measured demographics)")
+    notes.append(f"{cat_cfg.get('label') or 'This category'}: audience {a_lo}-{a_hi} overlaps your {lo}-{hi} target by "
+                 f"{round(overlap * 100)}%; {round(inter * 100)}% of its interests are in your profile")
+    v = 0.4 * overlap + 0.35 * inter + 0.25 * vid
+    return round(min(0.9, v), 3), notes
 
 
 def _replicability(members: list[dict], feas: float) -> float:
@@ -143,16 +112,119 @@ def _replicability(members: list[dict], feas: float) -> float:
         v = 0.95 if "hour" in e else 0.75 if "day" in e else 0.45 if "week" in e else feas
         if m["d"].get("barrier"):
             v -= 0.1
-        vals.append(v)
+        if (m["d"].get("followers") or 0) < 25_000:
+            v += 0.05  # a small account made it work
+        vals.append(min(1.0, v))
     return round(max(0.1, min(1.0, 0.6 * statistics.mean(vals) + 0.4 * feas)), 3)
 
 
-def _related_keywords(db, cats: dict, prof: dict) -> dict[str, list[str]]:
-    """Brand-fit TikTok search phrases per category, from searches seeded by that category (not general trending)."""
-    since = dt.datetime.now(UTC) - dt.timedelta(days=7)
+def _breakout(members: list[dict]) -> float:
+    outs = [m["d"]["outlier_score"] for m in members if m["d"].get("outlier_score")]
+    creators = {m["d"]["handle"] for m in members}
+    med = statistics.median(outs) if outs else 1
+    return round(0.7 * min(1.0, math.log10(max(med, 1)) / 2) + 0.3 * min(1.0, (len(creators) - 1) / 3), 3)
+
+
+def _evidence_quality(members: list[dict], now: dt.datetime) -> float:
+    creators = {m["d"]["handle"] for m in members}
+    base = {1: 0.4, 2: 0.65}.get(len(creators), 0.85)
+    posted = [m["posted"] for m in members if m["posted"]]
+    fresh = bool(posted) and (now - max(posted)).days <= 14
+    analysed = sum(1 for m in members if m["d"].get("concept")) / len(members)
+    return round(min(1.0, base + (0.1 if fresh else 0) + 0.05 * analysed), 3)
+
+
+def _trend(cat: str, pool: list[dict], related: dict, now: dt.datetime) -> tuple[float | None, list[str]]:
+    """Momentum of the category this week: share of its breakouts (all engines) posted in the last 14 days, how many
+    culture videos it has, and whether TikTok's related searches for it are live. Unknown without any of them."""
+    vids = [p for p in pool if p["cat"] == cat and p["eligible"]]
+    if not vids and not related.get(cat):
+        return None, []
+    fresh = [p for p in vids if p["posted"] and (now - p["posted"]).days <= 14]
+    culture = [p for p in vids if p["c"]["engine"] == "culture"]
+    share = len(fresh) / len(vids) if vids else 0.0
+    v = 0.5 * share + 0.3 * min(1.0, len(culture) / 10) + 0.2 * (1.0 if related.get(cat) else 0.0)
+    notes = [f"{len(fresh)} of {len(vids)} breakouts in this category were posted in the last 14 days"]
+    return round(v, 3), notes
+
+
+def _conversion(pers: float, arch: dict, members: list[dict]) -> float:
+    """Estimate only: personality-led formats with a series hook convert viewers into followers more often."""
+    small = statistics.mean(1.0 if (m["d"].get("followers") or SMALL) < 25_000 else 0.6 for m in members)
+    series = 0.85 if arch.get("why_return") else 0.5
+    return round(0.5 * pers + 0.3 * series + 0.2 * small, 3)
+
+
+# ------------------------------------------------------------------------------- intelligence for briefs
+NOT_TOPIC = seo.GENERIC_TAGS | {"gaming", "streamer", "streamers", "kick", "twitch", "music", "song", "rap", "dance",
+                                "reaction", "reacts", "edit", "edits", "funnymoments", "funnyvideo", "gta", "dating",
+                                "shorts", "gaming", "love"}
+
+
+def culture_topics(pool: list[dict], known: list[str]) -> dict[str, list[dict]]:
+    """What the culture engine says the audience is talking about, per category: repeated hashtags and famous names
+    across reposts, music edits and compilations (at least 2 videos)."""
+    by: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    for p in pool:
+        if p["c"]["engine"] != "culture" or not p["cat"]:
+            continue
+        topics = {re.sub(r"[^a-z0-9]", "", f) for f in p["c"]["famous"]}
+        for t in seo.caption_tags(p["d"].get("caption")):
+            if t not in NOT_TOPIC and not t.endswith(("clips", "clip", "core")) and len(t) > 3:
+                topics.add(t)
+        for t in topics:
+            by[p["cat"]][t].append(p)
+    out = {}
+    for cat, ts in by.items():
+        rows = [{"topic": t, "videos": len({x["d"]["video_id"] for x in vs}),
+                 "best_outlier": max(x["d"]["outlier_score"] or 0 for x in vs),
+                 "examples": [x["d"]["url"] for x in sorted(vs, key=lambda x: -(x["d"]["outlier_score"] or 0))[:2]],
+                 "famous": t in known}
+                for t, vs in ts.items()]
+        rows = [r for r in rows if r["videos"] >= 2]
+        rows = [r for r in rows if not any(o is not r and o["topic"] != r["topic"] and o["topic"].startswith(r["topic"])
+                                           and o["videos"] >= r["videos"] for o in rows)]  # "flight" inside "flightreacts"
+        rows.sort(key=lambda r: (-r["videos"], -r["best_outlier"]))
+        out[cat] = rows[:4]
+    return out
+
+
+def influencer_patterns(db, cats: dict, watch: dict[str, str], now: dt.datetime) -> dict[str, list[dict]]:
+    """Watchlist creators' own recent videos that touch a category, relative to that creator's own recent median."""
+    if not watch:
+        return {}
+    rows = db.scalars(select(CompetitorVideoSnapshot).where(
+        CompetitorVideoSnapshot.creator_handle.in_(list(watch)),
+        CompetitorVideoSnapshot.observed_at >= now - dt.timedelta(days=45))).all()
+    latest: dict[str, CompetitorVideoSnapshot] = {}
+    for r in rows:
+        if r.video_id not in latest or r.observed_at > latest[r.video_id].observed_at:
+            latest[r.video_id] = r
+    by_creator = defaultdict(list)
+    for r in latest.values():
+        by_creator[r.creator_handle].append(r)
+    out: dict[str, list[dict]] = defaultdict(list)
+    for h, vs in by_creator.items():
+        views = [v.views for v in vs if v.views]
+        med = statistics.median(views) if views else None
+        for v in vs:
+            text = fit.norm(v.caption)
+            for key, c in cats.items():
+                if any(fit._has(text, t) for t in c.get("include_terms", [])):
+                    out[key].append({"creator": watch.get(h, h), "handle": h, "caption": (v.caption or "")[:120],
+                                     "views": v.views, "creator_median": med, "url": v.url,
+                                     "vs_median": round(v.views / med, 2) if med and v.views else None})
+    for k in out:
+        out[k].sort(key=lambda x: -(x["vs_median"] or 0))
+        out[k] = out[k][:3]
+    return dict(out)
+
+
+def _related(db, cats: dict, prof: dict, now: dt.datetime) -> dict[str, list[str]]:
     seed_to_cat = {s.lower(): k for k, c in cats.items() for s in c.get("seeds", [])}
     out: dict[str, list[str]] = {k: [] for k in cats}
-    for s in db.scalars(select(SearchSnapshot).where(SearchSnapshot.kind == "related", SearchSnapshot.observed_at >= since)
+    for s in db.scalars(select(SearchSnapshot).where(SearchSnapshot.kind == "related",
+                                                     SearchSnapshot.observed_at >= now - dt.timedelta(days=7))
                         .order_by(SearchSnapshot.observed_at.desc())):
         cat = seed_to_cat.get((s.seed or "").lower())
         if not cat:
@@ -164,286 +236,273 @@ def _related_keywords(db, cats: dict, prof: dict) -> dict[str, list[str]]:
     return out
 
 
-def _hashtags(db, cat: str, cats: dict, members: list[dict]) -> list[dict]:
-    """Tags the breakouts actually used (minus generic ones) + a sized set from TikTok's suggestions."""
-    generic = {"fyp", "foryou", "foryoupage", "viral", "fy", "xyzbca", "trending", "funny", "tiktok", "explore", "fypage", "fypシ"}
-    cnt = Counter()
-    for m in members:
-        for t in re.findall(r"#(\w+)", m["d"].get("caption") or ""):
-            t = t.lower()
-            if t not in generic and not t.endswith("clips") and len(t) > 2:
-                cnt[t] += 1
-    terms = [re.sub(r"[^a-z0-9]", "", t.lower()) for t in (cats.get(cat) or {}).get("include_terms", [])]
-    used = [{"tag": f"#{t}", "posts": None, "views": None, "size": "seen on breakouts", "uses": n}
-            for t, n in cnt.most_common(12) if n >= 2 or any(x and (x in t or t in x) for x in terms)][:3]
-    sized = [h for h in intel.hashtag_set(db, cat, (cats.get(cat) or {}).get("seeds", []), n=3) if h["size"] != "brand"]
-    seen, out = set(), []
-    for h in used + sized:
-        if h["tag"].lower() not in seen:
-            seen.add(h["tag"].lower())
-            out.append(h)
-    return out[:5]
-
-
-def _sound(cat: str, members: list[dict], climbers: list[dict]) -> dict | None:
-    audio = " ".join(((m["d"].get("audio_mix") or "") for m in members)).lower()
+def _sound(cat: str, arch: dict, climbers: list[dict]) -> dict:
     if cat == "dance":
         good = [s for s in climbers if (s.get("momentum") or 0) > 0 and any(
-            g in " ".join(s.get("genres") or []).lower() for g in ("hip", "rap", "r&b", "rnb", "trap", "pop", "dance"))]
+            g in " ".join(s.get("genres") or []).lower() for g in ("hip", "rap", "r&b", "rnb", "trap"))]
         if good:
             s = good[0]
-            return {"id": s["id"], "name": s["name"], "artist": s["artist"], "rank": s["rank"],
-                    "note": "Climbing on TikTok's Commercial Music Library chart (licensed for business accounts). "
-                            "Check the in-app trending sounds too: the chart does not list every viral sound.",
-                    "label": "measured"}
-        return {"name": "Pick a currently trending hip-hop/R&B sound in the TikTok app", "label": "hypothesis",
-                "note": "No suitable climbing track in the licensed chart today."}
-    if "music" in audio:
-        return {"name": "Your voice + low background beat", "label": "AI-suggested",
-                "note": "The breakouts mixed voice over quiet music; keep the music well under your voice."}
-    return {"name": "Original audio (your voice)", "label": "AI-suggested", "note": "The breakouts were voice-led."}
+            return {"id": s["id"], "name": s["name"], "artist": s["artist"], "rank": s["rank"], "label": "measured",
+                    "note": "Climbing on TikTok's Commercial Music Library chart (licensed for business accounts)."}
+    return {"name": arch.get("sound") or "Original audio (your voice)", "label": "AI-suggested",
+            "note": "Your voice carries this format; keep any music well under it."}
 
 
-CAPTION_LINES = {
-    "videochat": "I was not ready for this one 😭", "interviews": "Their answer had me crying 😭",
-    "rizz": "Did I cook or nah? 😭", "reactions": "Nah this is crazy 😭", "talking": "Story time, and yes this really happened",
-    "relatable": "Tell me this isn't you 😭", "dance": "Had to hop on this one", "gta": "GTA RP is undefeated 😭",
-    "streaming": "Chat could not believe it 😭", "lifestyle": "A day with me",
-}
+# ------------------------------------------------------------------------------- build
+def gather(db, now: dt.datetime | None = None) -> dict:
+    """Gate + classify every cached research result. Shared by the radar and the research audit."""
+    now = now or dt.datetime.now(UTC)
+    from . import research
+    rows = db.scalars(select(BreakoutPost).where(BreakoutPost.observed_at >= now - dt.timedelta(days=EVIDENCE_DAYS),
+                                                 BreakoutPost.outlier_score >= MIN_OUTLIER)).all()
+    watch = {c.handle.lower(): (c.label or c.handle) for c in db.scalars(select(Creator).where(Creator.active.is_(True)))}
+    items = [(research.breakout_dict_raw(bp), research.breakout_dict(bp), bp.query_key, bp.posted_at) for bp in rows]
+    return gather_items(items, seed.categories(db), seed.profile(db), watch, now) | {"rows": len(rows)}
 
 
-def _caption(cat: str, kws: list[str]) -> str:
-    """Our own line (never another creator's text) + the strongest brand-fit search phrase for SEO."""
-    line = CAPTION_LINES.get(cat, "You have to see this 😭")
-    return f"{line} | {kws[0]}" if kws else line
+def gather_items(items, cats: dict, prof: dict, watch: dict[str, str], now: dt.datetime) -> dict:
+    """items: (raw, display dict, searched category, posted_at). Pure, so cached exports can be re-scored offline."""
+    known = sorted(set(prof.get("known_creators") or []) | set(classify.KNOWN_CREATORS) | set(watch)
+                   | {v.lower() for v in watch.values()})
+    pool, rejected, seen = [], Counter(), set()
+    for raw, d, qk, posted in sorted(items, key=lambda x: -(x[1].get("outlier_score") or 0)):
+        if d["video_id"] in seen:
+            rejected["duplicate"] += 1
+            continue
+        seen.add(d["video_id"])
+        if posted and now - posted > dt.timedelta(days=45):
+            rejected["too old"] += 1
+            continue
+        a = fit.assess_post(raw, cats, prof, prefer=qk if qk in cats else None)
+        c = classify.classify(raw, known, set(watch))
+        item = {"d": d, "raw": raw, "fit": a, "cat": a["category"], "c": c, "posted": posted, "eligible": a["eligible"],
+                "search": qk}
+        if not a["eligible"]:
+            key = a["blocked"] or ("no category match" if not a["category"] else "viewer mismatch")
+            item["reason"] = f"{a['blocked']}: {a['blocked_term']}" if a["blocked"] else key
+            rejected[key] += 1
+        pool.append(item)
+    return {"cats": cats, "prof": prof, "watch": watch, "known": known, "pool": pool, "rejected": dict(rejected),
+            "rows": len(items)}
+
+
+def candidates(g: dict, related: dict, now: dt.datetime) -> list[dict]:
+    cats, prof, pool = g["cats"], g["prof"], [p for p in g["pool"] if p["eligible"]]
+    feas = {k: float(c.get("feasibility", 0.7)) for k, c in cats.items()}
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for p in pool:
+        if p["c"]["engine"] != "original" or (p["d"].get("followers") or 0) >= SMALL:
+            continue
+        arch, _hits = concepts.match(p["cat"], _text(p["d"]))
+        if arch:
+            groups[(p["cat"], arch["key"])].append(p)
+    out = []
+    for (cat, key), members in groups.items():
+        arch = next(a for a in concepts.LIBRARY[cat] if a["key"] == key)
+        members.sort(key=lambda m: -(m["d"]["outlier_score"] or 0))
+        creators = {m["d"]["handle"] for m in members}
+        vfit, vnotes = viewer_alignment(cats[cat], prof, members)
+        orig = statistics.mean(classify.originality(m["c"]["type"]) for m in members)
+        pers = statistics.mean(classify.personality(m["c"]["type"], cat) for m in members)
+        trend, tnotes = _trend(cat, g["pool"], related, now)
+        comps = {
+            "brand_relevance": (min(0.95, statistics.mean(m["fit"]["brand_fit"] for m in members)), "estimated"),
+            "viewer_alignment": (vfit, "inferred"),
+            "originality": (orig, "estimated"),
+            "personality": (pers, "estimated"),
+            "replicability": (_replicability(members, feas.get(cat, 0.7)), "estimated"),
+            "breakout_strength": (_breakout(members), "measured"),
+            "trend_momentum": (trend, "measured" if trend is not None else "unknown"),
+            "evidence_quality": (_evidence_quality(members, now), "measured"),
+            "feasibility": (feas.get(cat, 0.7), "estimated"),
+            "follower_conversion": (_conversion(pers, arch, members), "estimated"),
+        }
+        components = {k: {"value": None if v is None else round(v, 3), "weight": WEIGHTS[k], "label": lab}
+                      for k, (v, lab) in comps.items()}
+        known_w = sum(c["weight"] for c in components.values() if c["value"] is not None)
+        score = round(100 * sum(c["value"] * c["weight"] for c in components.values() if c["value"] is not None) / known_w, 1)
+        posted = [m["posted"] for m in members if m["posted"]]
+        newest = max(posted) if posted else None
+        fresh_days = (now - newest).days if newest else None
+        outs = [m["d"]["outlier_score"] for m in members if m["d"]["outlier_score"]] or [0]
+        conf = ("high" if len(creators) >= 3 and fresh_days is not None and fresh_days <= 14
+                and components["evidence_quality"]["value"] >= 0.8 else
+                "medium" if len(creators) >= 2 or (max(outs) >= 20 and fresh_days is not None and fresh_days <= 14) else "low")
+        if 1 - known_w > 0.15 and conf != "low":
+            conf = {"high": "medium", "medium": "low"}[conf]
+        out.append({"cat": cat, "arch": arch, "members": members, "creators": creators, "score": score, "conf": conf,
+                    "components": components, "newest": newest, "fresh_days": fresh_days, "viewer_notes": vnotes,
+                    "trend_notes": tnotes, "related": related.get(cat, [])})
+    out.sort(key=lambda x: -x["score"])
+    return out
+
+
+def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[dict]]:
+    """Diversity + quality bar. Returns (picked, held back with the reason)."""
+    max_ideas = int(prefs.get("max_ideas", 5))
+    max_gaming = int(prefs.get("max_gaming_ideas", 1))
+    min_orig = float(prefs.get("min_originality", 0.6))
+    min_score = float(prefs.get("min_score", 70))
+    picked, held, ok, per_cat, gaming = [], [], [], Counter(), 0
+    for c in cands:
+        why = None
+        if not concepts.in_season(c["arch"], month):
+            why = "out of season"
+        elif c["components"]["originality"]["value"] < min_orig:
+            why = f"originality below {min_orig:g}"
+        elif c["components"]["personality"]["value"] < 0.6:
+            why = "not personality-driven enough"
+        elif c["score"] < min_score:
+            why = f"score below {min_score:g}"
+        (held.append({**c, "why": why}) if why else ok.append(c))
+    for second_round in (False, True):
+        for c in ok:
+            if any(c is p for p in picked) or len(picked) >= max_ideas:
+                continue
+            if per_cat[c["cat"]] >= (PER_CATEGORY if second_round else 1):
+                continue
+            if second_round and c["score"] < min_score + 10:
+                continue  # a second idea from the same category must clear a higher bar
+            if c["cat"] in GAMING and gaming >= max_gaming:
+                continue
+            picked.append(c)
+            per_cat[c["cat"]] += 1
+            gaming += c["cat"] in GAMING
+    for c in ok:
+        if not any(c is p for p in picked):
+            held.append({**c, "why": "diversity limit (one per category unless it clears a higher bar, gaming cap, "
+                                     "max ideas)"})
+    picked.sort(key=lambda x: -x["score"])
+    return picked, held
 
 
 def build(db) -> dict:
     now = dt.datetime.now(UTC)
-    cats = seed.categories(db)
-    prof = seed.profile(db)
+    g = gather(db, now)
+    cats, prof = g["cats"], g["prof"]
     slots = seed.get_setting(db, "posting_slots_et") or ["16:00", "19:00"]
-    feas = {k: float(c.get("feasibility", 0.7)) for k, c in cats.items()}
-    feas.update(seed.get_setting(db, "feasibility") or {})
-
-    from . import research
-    videos = intel.own_video_table(db)
-    perf = intel.category_performance(videos)
     timing = intel.posting_times(db, slots)
-    kws = _related_keywords(db, cats, prof)
+    videos = intel.own_video_table(db)
     climbers = intel.sound_climbers(db, limit=30)
+    cands = candidates(g, _related(db, cats, prof, now), now)
+    picked, held = pick(cands, prof.get("content_preferences") or {}, now.astimezone(ET).month)
+    topics = culture_topics(g["pool"], g["known"])
+    infl = influencer_patterns(db, cats, g["watch"], now)
 
-    # 1-2. evidence pool + mandatory gate
-    rows = db.scalars(select(BreakoutPost).where(BreakoutPost.observed_at >= now - dt.timedelta(days=EVIDENCE_DAYS),
-                                                 BreakoutPost.outlier_score >= MIN_OUTLIER)).all()
-    eligible, rejected, seen_vid = [], Counter(), set()
-    for bp in sorted(rows, key=lambda r: -(r.outlier_score or 0)):
-        if bp.video_id in seen_vid:
-            continue
-        if bp.posted_at and now - bp.posted_at > dt.timedelta(days=45):
-            rejected["too old"] += 1
-            continue
-        raw = research.breakout_dict_raw(bp)
-        a = fit.assess_post(raw, cats, prof, prefer=bp.query_key if bp.query_key in cats else None)
-        if not a["eligible"]:
-            rejected[a["blocked"] or ("no category match" if not a["category"] else "viewer mismatch")] += 1
-            continue
-        seen_vid.add(bp.video_id)
-        d = research.breakout_dict(bp)
-        an = bp.analysis or {}
-        d["audio_mix"] = (an.get("audio") or {}).get("audio_mix") if isinstance(an.get("audio"), dict) else None
-        d["execution"] = an.get("execution") if isinstance(an.get("execution"), dict) else {}
-        d["contrast"] = an.get("contrast")
-        eligible.append({"d": d, "fit": a, "cat": a["category"]})
-
-    # 3-4. formats
-    cands = []
-    for members in _cluster(eligible):
-        cat = members[0]["cat"]
-        lead = members[0]["d"]
-        creators = {m["d"]["handle"] for m in members}
-        outs = [m["d"]["outlier_score"] for m in members if m["d"]["outlier_score"]]
-        med_out = statistics.median(outs)
-        strength = 0.7 * min(1.0, math.log10(max(med_out, 1)) / 2) + 0.3 * min(1.0, (len(creators) - 1) / 3)
-        fit_v = statistics.mean(0.5 * m["fit"]["brand_fit"] + 0.5 * m["fit"]["viewer_fit"] for m in members)
-        posted = [dt.datetime.fromisoformat(m["d"]["posted_at"]) for m in members if m["d"]["posted_at"]]
-        newest = max(posted) if posted else None
-        recency = max(0.1, min(1.0, 1 - (now - newest).days / EVIDENCE_DAYS)) if newest else 0.3
-        small = statistics.mean(1.0 if (m["d"]["followers"] or 10**9) < 25_000 else 0.6 if (m["d"]["followers"] or 10**9) < 100_000
-                                else 0.2 for m in members)
-        own, own_label = intel.own_history_score(cat, perf)
-        comps = {
-            "breakout_strength": {"value": round(strength, 3), "weight": WEIGHTS["breakout_strength"], "label": "measured"},
-            "fit": {"value": round(fit_v, 3), "weight": WEIGHTS["fit"], "label": "estimated"},
-            "recency": {"value": round(recency, 3), "weight": WEIGHTS["recency"], "label": "measured" if newest else "missing"},
-            "replicability": {"value": _replicability(members, feas.get(cat, 0.7)), "weight": WEIGHTS["replicability"],
-                              "label": "estimated"},
-            "small_creator": {"value": round(small, 3), "weight": WEIGHTS["small_creator"], "label": "measured"},
-            "own_history": {"value": own if own is not None else 0.4, "weight": WEIGHTS["own_history"],
-                            "label": own_label if own is not None else "missing"},
-        }
-        score = round(100 * sum(v["value"] * v["weight"] for v in comps.values()), 1)
-        fresh_days = (now - newest).days if newest else None
-        conf = ("high" if len(creators) >= 3 and fresh_days is not None and fresh_days <= 14 else
-                "medium" if len(creators) >= 2 or med_out >= 10 else "low")
-        cands.append({"cat": cat, "members": members, "lead": lead, "creators": creators, "score": score, "conf": conf,
-                      "components": comps, "med_out": med_out, "newest": newest, "fresh_days": fresh_days})
-    cands.sort(key=lambda x: -x["score"])
-
-    picked, per_cat = [], Counter()
-    for cnd in cands:
-        if per_cat[cnd["cat"]] >= PER_CATEGORY:
-            continue
-        picked.append(cnd)
-        per_cat[cnd["cat"]] += 1
-        if len(picked) >= MAX_IDEAS:
-            break
-
-    # 5. speculative ideas only when research is thin (clearly labelled)
-    speculative = []
-    if len(picked) < 3:
-        for cat in sorted(cats, key=lambda k: cats[k].get("priority", 2)):
-            if per_cat[cat] or not kws.get(cat):
-                continue
-            speculative.append({"cat": cat, "keyword": kws[cat][0]})
-            if len(speculative) >= min(2, 3 - len(picked)):
-                break
-
+    eligible = [p for p in g["pool"] if p["eligible"]]
+    engines = Counter(p["c"]["engine"] for p in eligible)
     date_et = now.astimezone(ET).date()
     inputs = {
         "algorithm": VERSION, "own_videos": len(videos),
         "account_days": db.scalar(select(func.count()).select_from(AccountDaily)),
-        "breakout_videos_considered": len(rows), "eligible_breakouts": len(eligible),
-        "rejected": dict(rejected), "formats": len(cands), "researched_ideas": len(picked),
-        "speculative_ideas": len(speculative),
+        "breakout_videos_considered": g["rows"], "eligible_breakouts": len(eligible), "rejected": g["rejected"],
+        "engines": dict(engines), "types": dict(Counter(p["c"]["type"] for p in eligible)),
+        "original_creators": len({p["d"]["handle"] for p in eligible if p["c"]["engine"] == "original"}),
+        "formats": len(cands), "researched_ideas": len(picked), "speculative_ideas": 0,
+        "held_back": [{"category": h["cat"], "format": h["arch"]["key"], "score": h["score"], "why": h["why"]} for h in held],
         "last_research": _iso(db.scalar(select(func.max(BreakoutPost.observed_at)))),
         "last_search": _iso(db.scalar(select(func.max(SearchSnapshot.observed_at)))),
         "last_sounds": _iso(db.scalar(select(func.max(SoundSnapshot.observed_at)))),
         "last_hashtags": _iso(db.scalar(select(func.max(HashtagSnapshot.observed_at)))),
         "last_posts": _iso(db.scalar(select(func.max(OwnVideoSnapshot.confirmed_until)))),
-        "researched_categories": sorted({b["cat"] for b in eligible}),
+        "researched_categories": sorted({p["cat"] for p in eligible}),
+        "categories_with_original_proof": sorted({c["cat"] for c in cands}),
     }
     run = RadarRun(date_et=date_et, inputs=inputs, timing=_jsonable(timing), algorithm_version=VERSION)
     db.add(run)
     db.flush()
-    rank = 0
-    for cnd in picked:
-        rank += 1
-        _store_researched(db, run, rank, cnd, cats, kws, climbers, timing)
-    for sp in speculative:
-        rank += 1
-        _store_speculative(db, run, rank, sp, cats, kws, timing)
-    return {"run_id": run.id, "ideas": rank, "researched": len(picked), "speculative": len(speculative),
-            "eligible_breakouts": len(eligible), "rejected": dict(rejected), "date_et": date_et.isoformat()}
+    for rank, cnd in enumerate(picked, 1):
+        db.add(_idea(run, rank, cnd, g, topics.get(cnd["cat"], []), infl.get(cnd["cat"], []), climbers, timing,
+                     date_et.isoformat()))
+    return {"run_id": run.id, "ideas": len(picked), "researched": len(picked), "speculative": 0,
+            "eligible_breakouts": len(eligible), "rejected": g["rejected"], "engines": dict(engines),
+            "held_back": len(held), "date_et": date_et.isoformat()}
 
 
-def _store_researched(db, run, rank, cnd, cats, kws, climbers, timing) -> None:
-    cat, c = cnd["cat"], cats[cnd["cat"]]
-    label = c.get("label", cat)
-    lead, members = cnd["lead"], cnd["members"]
-    template = (lead.get("template") or "").strip()
-    concept = _you(lead.get("concept")) or template.capitalize()
+def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: str) -> dict:
+    """Everything the owner needs to make the video (pure: used by the radar and by offline acceptance tests)."""
+    cat, arch, members = cnd["cat"], cnd["arch"], cnd["members"]
+    c = g["cats"][cat]
+    v = concepts.variant(arch, date_key)
+    known = g["known"]
+    idea_text = " ".join([v["title"], v["record"], v["hook"], " ".join(v["steps"]), v["caption"], c.get("label", ""),
+                          " ".join(v.get("keywords", []))])
+    idea_vocab = seo.vocab(idea_text, c.get("include_terms", []), c.get("seeds", []), v.get("tags", []))
+    # hashtags: the library's core tags + complete tags the proof videos used; every one must be about this video
+    cand = [{"tag": f"#{t}", "posts": None, "views": None, "size": "core (AI-suggested)"} for t in v.get("tags", [])]
+    used = Counter(t for m in members for t in seo.caption_tags(m["d"].get("caption")))
+    cand += [{"tag": f"#{t}", "posts": None, "views": None, "size": f"used by {n} proof video(s)"}
+             for t, n in used.most_common(10)]
+    cand.append({"tag": "#jaysociety", "posts": None, "views": None, "size": "brand"})
+    trunc = set().union(*(seo.truncated_tags(m["d"].get("caption")) for m in members))
+    tags, dropped_tags = seo.clean_hashtags(cand, idea_text, idea_vocab, known, trunc)
+    kw_measured, dropped_kw = seo.clean_keywords(cnd.get("related", []), idea_text, idea_vocab, known)
+    kw_ai, dropped_ai = seo.clean_keywords([k for k in v.get("keywords", []) if k.lower() not in
+                                            (x.lower() for x in kw_measured)], idea_text, idea_vocab, known)
+    dropped_kw += dropped_ai
+    keywords = ([{"keyword": k, "label": "measured", "source": "TikTok related search"} for k in kw_measured]
+                + [{"keyword": k, "label": "AI-suggested", "source": "concept library"} for k in kw_ai])[:4]
     durs = [m["d"]["duration_s"] for m in members if m["d"].get("duration_s")]
-    dur = statistics.median(durs) if durs else None
+    dur = int(max(10, round(statistics.median(durs) / 5) * 5)) if durs else arch.get("duration_s")
+    tiers = Counter("<5K" if (m["d"]["followers"] or 0) < 5_000 else "5-25K" if (m["d"]["followers"] or 0) < 25_000
+                    else "25-100K" for m in members)
     outs = sorted(m["d"]["outlier_score"] for m in members if m["d"]["outlier_score"])
-    tiers = Counter("<5K" if (m["d"]["followers"] or 10**9) < 5_000 else "<25K" if (m["d"]["followers"] or 10**9) < 25_000
-                    else "<100K" if (m["d"]["followers"] or 10**9) < 100_000 else "100K+" for m in members)
+    proof = [{"url": m["d"]["url"], "handle": m["d"]["handle"], "followers": m["d"]["followers"], "views": m["d"]["views"],
+              "outlier_score": m["d"]["outlier_score"], "creator_median": m["d"]["creator_median"],
+              "duration_s": m["d"]["duration_s"], "posted_at": m["d"]["posted_at"], "concept": m["d"]["concept"],
+              "type": m["c"]["label"], "engine": "original"} for m in members[:5]]
+    trend = []
+    if topics:
+        trend.append({"text": "What this audience is clipping and reposting in this category right now: " + "; ".join(
+            f"{t['topic']} ({t['videos']} videos, best {t['best_outlier']:g}x)" for t in topics[:3])
+            + ". Use as talking points or reaction material, not as a format to copy.",
+            "examples": [u for t in topics[:3] for u in t["examples"][:1]], "label": "culture signal"})
+    trend += [{"text": n, "label": "measured"} for n in cnd["trend_notes"]]
+    if kw_measured:
+        trend.append({"text": "People are searching: " + ", ".join(kw_measured[:3]), "label": "measured"})
+    infl_rows = [{"text": f"{x['creator']}: \"{x['caption'][:80]}\" {_short(x['views'])} views"
+                          + (f" ({x['vs_median']:g}x their own recent median)" if x.get("vs_median") else ""),
+                  "url": x["url"], "label": "influencer context"} for x in infl[:2]]
     aud = c.get("audience") or {}
-    ages = aud.get("ages") or [18, 29]
-    lead_fit = members[0]["fit"]
-    aud_notes = sorted({r for m in members for r in m["fit"]["why"][1:]})
-    why = [f"{label} is one of your core categories; the lead video " + (lead_fit["why"][0] if lead_fit["why"] else "fits it") + ".",
-           f"Ideal viewer for {label}: {ages[0]}-{ages[1]}, {aud.get('gender', 'mixed')} audience, into "
-           f"{', '.join((aud.get('interests') or [])[:3])}.",
-           "Who watched the breakouts (vidIQ): " + ("; ".join(aud_notes) if aud_notes else "not stated") + "."]
-    small_n = tiers.get("<5K", 0) + tiers.get("<25K", 0)
-    if small_n:
-        why.append(f"{small_n} of {len(members)} breakout(s) came from accounts under 25K followers, so the format, not an "
-                   "existing fanbase, drove the views. That is what a growing account needs.")
-    contrast = next((m["d"]["contrast"] for m in members if isinstance(m["d"].get("contrast"), dict)
-                     and m["d"]["contrast"].get("available")), None)
-    opportunity = (f"{len(members)} video(s) from {len(cnd['creators'])} creator(s) in the last {EVIDENCE_DAYS} days beat the "
-                   f"creator's usual views by {outs[0]:g}x" + (f" to {outs[-1]:g}x" if len(outs) > 1 else "")
-                   + f" (median {cnd['med_out']:g}x). Creator sizes: "
-                   + ", ".join(f"{n} {t}" for t, n in tiers.most_common()) + ".")
-    if contrast:
-        opportunity += (f" Compared with that creator's ordinary posts (median {_short(contrast.get('ordinary_median_views'))} "
-                        "views): " + ("; ".join(contrast.get("differences") or []) or "no clear length/caption difference") + ".")
-    hv, ht, ha = lead.get("hook_visual"), lead.get("hook_text"), lead.get("hook_audio")
-    hook = " ".join(filter(None, [f"Open on: {hv.rstrip('.')}." if hv else None,
-                                  f"On-screen text in this style: \"{ht}\"." if ht else None,
-                                  f"Audio from frame one: {ha.rstrip('.')}." if ha else None])) or None
-    ex = lead.get("execution") or {}
-    fmt_line = template or lead.get("style") or "see inspiration videos"
-    if lead.get("style") and template and lead["style"].lower() not in template.lower():
-        fmt_line += f" ({lead['style']})"
-    steps = [f"Format: {fmt_line}."]
-    if ex.get("pacing"):
-        steps.append(f"Pacing: {ex['pacing']}" + (f"; visual changes: {ex['visual_changes']}" if ex.get("visual_changes") else "") + ".")
-    if ex.get("text_overlays"):
-        steps.append(f"Text on screen: {ex['text_overlays']}.")
-    steps += PRODUCTION.get(cat, [])
-    if lead.get("barrier"):
-        steps.append(f"Heads-up: {lead['barrier'].rstrip('.')}.")
-    dur_txt = None
-    if dur:
-        lo, hi = int(min(durs)), int(max(durs))
-        dur_txt = f"About {max(7, int(round(dur / 5) * 5))}s" + (f" (the breakouts ran {lo}-{hi}s)" if hi > lo else "")
-    cat_kws = kws.get(cat, [])[:5]
-    newest = cnd["newest"]
-    details = {
-        "concept": concept, "template": template or None, "category_label": label, "why_fit": why,
-        "opportunity": opportunity, "instructions": steps, "duration": dur_txt, "duration_s": dur,
-        "caption": _caption(cat, cat_kws), "caption_label": "AI-suggested draft: run it through the Humanizer",
-        "freshness": {"newest_breakout_posted": newest.isoformat() if newest else None,
+    why_fit = [f"{c.get('label', cat)} is one of your categories (research weight {c.get('research_weight', '?')}%).",
+               arch["why_audience"], *cnd["viewer_notes"]]
+    opportunity = (f"{len(members)} original video(s) from {len(cnd['creators'])} small creator(s) "
+                   f"({', '.join(f'{n} at {t}' for t, n in tiers.most_common())} followers) beat their usual views by "
+                   f"{outs[0]:g}x" + (f" to {outs[-1]:g}x" if len(outs) > 1 else "") + f" in the last {EVIDENCE_DAYS} "
+                   "days. These are the creators' own videos, not reposted clips.")
+    return {
+        "concept": v["title"], "category_label": c.get("label", cat), "format": arch["key"],
+        "record": v["record"], "instructions": v["steps"], "entertainment": arch["entertainment"],
+        "why_audience": arch["why_audience"], "why_return": arch["why_return"], "why_fit": why_fit,
+        "opportunity": opportunity, "inspiration": proof, "trend_evidence": trend, "influencer_patterns": infl_rows,
+        "hook": v["hook"], "duration": f"About {dur}s" + (f" (proof videos ran {int(min(durs))}-{int(max(durs))}s)"
+                                                            if durs and max(durs) > min(durs) else ""),
+        "duration_s": dur, "caption": v["caption"], "caption_label": "AI-suggested draft: run it through the Humanizer",
+        "hashtags": tags, "keywords": keywords, "seo_removed": dropped_tags + dropped_kw,
+        "pattern": len(cnd["creators"]) >= 2,
+        "ideal_viewer": {"ages": aud.get("ages"), "gender": aud.get("gender"), "basis": "inferred"},
+        "freshness": {"newest_breakout_posted": cnd["newest"].isoformat() if cnd["newest"] else None,
                       "newest_age_days": cnd["fresh_days"],
                       "researched_at": max((m["d"]["observed_at"] for m in members), default=None)},
-        "inspiration": [{"url": m["d"]["url"], "handle": m["d"]["handle"], "followers": m["d"]["followers"],
-                         "views": m["d"]["views"], "outlier_score": m["d"]["outlier_score"],
-                         "creator_median": m["d"]["creator_median"], "duration_s": m["d"]["duration_s"],
-                         "posted_at": m["d"]["posted_at"], "concept": m["d"]["concept"]} for m in members[:5]],
-        "pattern": len(cnd["creators"]) >= 2,
     }
-    evidence = [{"text": f"@{m['d']['handle']} ({_short(m['d']['followers'])} followers): {_short(m['d']['views'])} views, "
-                         f"{m['d']['outlier_score']:g}x their median of {_short(m['d']['creator_median'])}",
-                 "label": "measured", "source": "vidIQ outlier search", "ref": m["d"]["url"], "kind": "comparable"}
-                for m in members[:4]]
-    evidence.append({"text": f"What the lead video is: {lead.get('concept')}", "label": "AI-suggested",
-                     "source": "vidIQ video analysis"})
-    evidence.append({"text": "Fit check: " + "; ".join(lead_fit["why"]), "label": "estimated", "source": "JSI brand/viewer gate"})
-    evidence.append({"kind": "comparables", "items": [m["d"] | {"similarity": 1.0} for m in members[:4]]})
-    db.add(RadarIdea(
-        run_id=run.id, rank=rank, category=cat, kind="breakout_format", title=(concept or template)[:300],
-        action=f"Make your own version of this {label.lower()} format: same structure, your personality and voice.",
-        hook=hook, score=cnd["score"], confidence=cnd["conf"], components=cnd["components"], evidence=_jsonable(evidence),
-        hashtags=_hashtags(db, cat, cats, members) + [{"tag": "#jaysociety", "posts": None, "views": None, "size": "brand"}],
-        keywords=cat_kws or None, sound=_sound(cat, members, climbers), post_time_et=intel.suggested_slot(timing, rank - 1),
-        evidence_level="researched", details=_jsonable(details)))
 
 
-def _store_speculative(db, run, rank, sp, cats, kws, timing) -> None:
-    cat, kw = sp["cat"], sp["keyword"]
-    c = cats[cat]
-    label = c.get("label", cat)
-    details = {
-        "concept": f"A {label.lower()} video built around \"{kw}\"", "category_label": label,
-        "why_fit": [f"{label} is one of your core categories.",
-                    f"People are searching \"{kw}\" on TikTok (a related search for this category's seed terms)."],
-        "opportunity": "Speculative: no breakout video backs this yet. It fits your brand and is being searched, but there "
-                       "is no proof the format performs. Treat it as a test.",
-        "instructions": PRODUCTION.get(cat, []), "duration": None, "caption": kw[:1].upper() + kw[1:],
-        "caption_label": "AI-suggested draft", "freshness": {"researched_at": None}, "inspiration": [],
-        "ideal_viewer": c.get("audience"),
-    }
-    db.add(RadarIdea(
-        run_id=run.id, rank=rank, category=cat, kind="speculative", title=details["concept"][:300],
-        action=f"Optional test: say \"{kw}\" early and put it in the caption.", hook=None, score=0.0, confidence="low",
-        components={"evidence": {"value": None, "weight": 1.0, "label": "missing"}},
-        evidence=[{"text": f"\"{kw}\" appears in TikTok's related searches for your {label} seed terms",
-                   "label": "measured", "source": "TikTok discovery_search"},
-                  {"text": "Not backed by a breakout video yet: speculative.", "label": "hypothesis", "source": "JSI"}],
-        hashtags=intel.hashtag_set(db, cat, c.get("seeds", []), n=3), keywords=kws.get(cat, [])[:5] or None, sound=None,
-        post_time_et=intel.suggested_slot(timing, rank - 1), evidence_level="speculative", details=_jsonable(details)))
+def _idea(run, rank, cnd, g, topics, infl, climbers, timing, date_key) -> RadarIdea:
+    b = brief(cnd, g, topics, infl, date_key)
+    evidence = [{"text": f"@{p['handle']} ({_short(p['followers'])} followers, {p['type']}): {_short(p['views'])} views, "
+                         f"{p['outlier_score']:g}x their median of {_short(p['creator_median'])}",
+                 "label": "measured", "source": "vidIQ outlier search", "ref": p["url"], "kind": "comparable"}
+                for p in b["inspiration"][:4]]
+    evidence += [{"text": t["text"], "label": "estimated" if t["label"] == "culture signal" else t["label"],
+                  "source": "culture & trend engine"} for t in b["trend_evidence"]]
+    evidence += [{"text": x["text"], "label": "measured", "source": "influencer intelligence (not a target)", "ref": x["url"]}
+                 for x in b["influencer_patterns"]]
+    return RadarIdea(
+        run_id=run.id, rank=rank, category=cnd["cat"], kind="original_format", title=b["concept"][:300],
+        action=b["record"], hook=b["hook"], score=cnd["score"], confidence=cnd["conf"], components=cnd["components"],
+        evidence=_jsonable(evidence), hashtags=b["hashtags"], keywords=[k["keyword"] for k in b["keywords"]] or None,
+        sound=_sound(cnd["cat"], cnd["arch"], climbers), post_time_et=intel.suggested_slot(timing, rank - 1),
+        evidence_level="researched", details=_jsonable(b))
 
 
 def _iso(v):

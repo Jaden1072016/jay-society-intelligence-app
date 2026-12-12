@@ -55,7 +55,23 @@ Updated 2026-12-11. Legend: ✅ done and tested · 🟡 built, waiting on a depe
 - [x] Ideas only from researched breakouts; thin evidence labelled speculative; up to 7 ideas, max 2 per category
 - [x] Full brief per idea (fit, inspiration links + metrics, opportunity, hook, steps, length, caption, keywords, hashtags, sound, post time, confidence, freshness)
 - [x] vidIQ comparables tested: video-chat query 5/10 on brand after gate, GTA RP 8/8
-- [ ] Production regeneration with research credits (daily cap resets 00:00 UTC)
+- [x] Production regeneration with research credits (2026-12-12 run 12: 20 credits, gta/rizz/reactions/streaming, 80 videos)
+
+## Research Intelligence V4 (2026-12-12)
+- [x] Qualitative audit of the 80 cached videos: most "breakouts" were clip pages of famous streamers, not small creators' own work
+- [x] Originality classifier (`classify.py`): 5 original types, 4 culture types, uncertain; decided by vidIQ description, caption, tags/mentions and size, never by username alone
+- [x] Three engines: Original Creator Discovery (only proof), Influencer Intelligence (watchlist's own videos, context only), Cultural & Trend Intelligence (reposts/edits/compilations, talking points only)
+- [x] Influencer study replaces the empty `creatorHandles` sweep: one watchlist creator's latest videos per week (5 credits); profile-videos parser fixed (also fixes the weekly contrast)
+- [x] Ten separate scoring dimensions with measured / estimated / inferred labels; unknown dimensions left out and lower confidence; viewer alignment inferred and capped below perfect; per-category personality (dance not penalised)
+- [x] Concept library: specific, recordable ideas per category (record, steps, entertainment, why viewers return, hook, caption, keywords, tags, sound); variants rotate by date
+- [x] SEO validation (`seo.py`): malformed, truncated, generic, unrelated and wrong-creator hashtags/keywords removed; removals shown in the brief
+- [x] Research weights per category (15/15/15/10/10/10/8/7/5/5), owner-editable; research order follows weights, never-researched first
+- [x] Content preferences (max ideas 5, max gaming 1, min score 70, min originality 0.6) and known-creator list, editable in More
+- [x] No speculative filler: an idea needs original-creator proof
+- [x] Acceptance test re-scoring the 80 cached production videos (18 original, 58 culture, 2 uncertain)
+- [ ] Production: regenerate (0 credits), audit log with engine classification, old vs new ranking
+- [ ] Research the 6 categories with no data yet (Monkey/Omegle, interviews, talking, relatable, dance, lifestyle) at 20 credits/night
+- [ ] Owner review of the actual recommendations before marking the Daily Content Radar complete
 
 ## Phases 3-7
 | Phase | Item | Status |
@@ -81,7 +97,7 @@ Updated 2026-12-11. Legend: ✅ done and tested · 🟡 built, waiting on a depe
 | 7 | Attribution: impression-source shares, early vs recent, correlation with wins | ✅ |
 
 ## Test results (latest)
-- **Backend:** 116 passed (2026-12-11, radar 3). Earlier: 108 passed (after Phases 3–7). Earlier: 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
+- **Backend:** 140 passed (2026-12-12, research intelligence V4). Earlier: 116 passed (radar 3). Earlier: 108 passed (after Phases 3–7). Earlier: 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
 - **Frontend:** TypeScript strict and `next build` pass. Mobile screenshots checked.
 - **Bugs found and fixed by tests:**
   - Failed logins were rolled back, so the rate limiter never triggered.
