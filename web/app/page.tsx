@@ -33,6 +33,7 @@ type Details = {
   seo_removed?: { tag?: string; keyword?: string; why: string }[];
   target?: Target | null; beats?: string[]; differs?: string | null; feedback_applied?: string[];
   post_time?: { slot_et: string; label: string; confidence: string; why: string[] } | null;
+  source?: "ai" | "library"; source_label?: string; trial?: boolean;
 };
 type Target = {
   url: string; handle: string; views: number; outlier_score: number; age_days: number; kind: string; subject: string;
@@ -372,6 +373,9 @@ export default function TodayPage() {
                     <span className="chip warn" title="Fits your brand but no breakout video backs it yet">Speculative</span>
                   )}
                   {!i.evidence_level && <span className="chip ghost">{KIND[i.kind] || i.kind}</span>}
+                  {i.details?.source === "ai" && (
+                    <span className="chip ghost" title={i.details.source_label}>{i.details.trial ? "AI concept (trial)" : "AI concept"}</span>
+                  )}
                   <span className="score" title="Opportunity score (0-100)">{Math.round(i.score)}</span>
                 </div>
                 <h2>{i.title}</h2>

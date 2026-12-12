@@ -280,11 +280,10 @@ def gather_items(items, cats: dict, prof: dict, watch: dict[str, str], now: dt.d
 
 
 def candidates(g: dict, related: dict, now: dt.datetime) -> list[dict]:
-    cats, prof, pool = g["cats"], g["prof"], [p for p in g["pool"] if p["eligible"]]
-    feas = {k: float(c.get("feasibility", 0.7)) for k, c in cats.items()}
+    pool = [p for p in g["pool"] if p["eligible"]]
     groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for p in pool:
-        if p["c"]["engine"] != "original" or (p["d"].get("followers") or 0) >= SMALL:
+        if not is_proof(p):
             continue
         arch, _hits = concepts.match(p["cat"], _text(p["d"]))
         if arch:
@@ -292,42 +291,54 @@ def candidates(g: dict, related: dict, now: dt.datetime) -> list[dict]:
     out = []
     for (cat, key), members in groups.items():
         arch = next(a for a in concepts.LIBRARY[cat] if a["key"] == key)
-        members.sort(key=lambda m: -(m["d"]["outlier_score"] or 0))
-        creators = {m["d"]["handle"] for m in members}
-        vfit, vnotes = viewer_alignment(cats[cat], prof, members)
-        orig = statistics.mean(classify.originality(m["c"]["type"]) for m in members)
-        pers = statistics.mean(classify.personality(m["c"]["type"], cat) for m in members)
-        trend, tnotes = _trend(cat, g["pool"], related, now)
-        comps = {
-            "brand_relevance": (min(0.95, statistics.mean(m["fit"]["brand_fit"] for m in members)), "estimated"),
-            "viewer_alignment": (vfit, "inferred"),
-            "originality": (orig, "estimated"),
-            "personality": (pers, "estimated"),
-            "replicability": (_replicability(members, feas.get(cat, 0.7)), "estimated"),
-            "breakout_strength": (_breakout(members), "measured"),
-            "trend_momentum": (trend, "measured" if trend is not None else "unknown"),
-            "evidence_quality": (_evidence_quality(members, now), "measured"),
-            "feasibility": (feas.get(cat, 0.7), "estimated"),
-            "follower_conversion": (_conversion(pers, arch, members), "estimated"),
-        }
-        components = {k: {"value": None if v is None else round(v, 3), "weight": WEIGHTS[k], "label": lab}
-                      for k, (v, lab) in comps.items()}
-        known_w = sum(c["weight"] for c in components.values() if c["value"] is not None)
-        score = round(100 * sum(c["value"] * c["weight"] for c in components.values() if c["value"] is not None) / known_w, 1)
-        posted = [m["posted"] for m in members if m["posted"]]
-        newest = max(posted) if posted else None
-        fresh_days = (now - newest).days if newest else None
-        outs = [m["d"]["outlier_score"] for m in members if m["d"]["outlier_score"]] or [0]
-        conf = ("high" if len(creators) >= 3 and fresh_days is not None and fresh_days <= 14
-                and components["evidence_quality"]["value"] >= 0.8 else
-                "medium" if len(creators) >= 2 or (max(outs) >= 20 and fresh_days is not None and fresh_days <= 14) else "low")
-        if 1 - known_w > 0.15 and conf != "low":
-            conf = {"high": "medium", "medium": "low"}[conf]
-        out.append({"cat": cat, "arch": arch, "members": members, "creators": creators, "score": score, "conf": conf,
-                    "components": components, "newest": newest, "fresh_days": fresh_days, "viewer_notes": vnotes,
-                    "trend_notes": tnotes, "related": related.get(cat, [])})
+        out.append(score_group(cat, arch, members, g, related, now))
     out.sort(key=lambda x: -x["score"])
     return out
+
+
+def is_proof(p: dict) -> bool:
+    """Only small creators' own original videos can prove a format."""
+    return p["eligible"] and p["c"]["engine"] == "original" and (p["d"].get("followers") or 0) < SMALL
+
+
+def score_group(cat: str, arch: dict, members: list[dict], g: dict, related: dict, now: dt.datetime) -> dict:
+    """The ten scoring dimensions for one format backed by `members` (shared by library and AI concepts)."""
+    cats, prof = g["cats"], g["prof"]
+    feas = float(cats[cat].get("feasibility", 0.7))
+    members = sorted(members, key=lambda m: -(m["d"]["outlier_score"] or 0))
+    creators = {m["d"]["handle"] for m in members}
+    vfit, vnotes = viewer_alignment(cats[cat], prof, members)
+    orig = statistics.mean(classify.originality(m["c"]["type"]) for m in members)
+    pers = statistics.mean(classify.personality(m["c"]["type"], cat) for m in members)
+    trend, tnotes = _trend(cat, g["pool"], related, now)
+    comps = {
+        "brand_relevance": (min(0.95, statistics.mean(m["fit"]["brand_fit"] for m in members)), "estimated"),
+        "viewer_alignment": (vfit, "inferred"),
+        "originality": (orig, "estimated"),
+        "personality": (pers, "estimated"),
+        "replicability": (_replicability(members, feas), "estimated"),
+        "breakout_strength": (_breakout(members), "measured"),
+        "trend_momentum": (trend, "measured" if trend is not None else "unknown"),
+        "evidence_quality": (_evidence_quality(members, now), "measured"),
+        "feasibility": (feas, "estimated"),
+        "follower_conversion": (_conversion(pers, arch, members), "estimated"),
+    }
+    components = {k: {"value": None if v is None else round(v, 3), "weight": WEIGHTS[k], "label": lab}
+                  for k, (v, lab) in comps.items()}
+    known_w = sum(c["weight"] for c in components.values() if c["value"] is not None)
+    score = round(100 * sum(c["value"] * c["weight"] for c in components.values() if c["value"] is not None) / known_w, 1)
+    posted = [m["posted"] for m in members if m["posted"]]
+    newest = max(posted) if posted else None
+    fresh_days = (now - newest).days if newest else None
+    outs = [m["d"]["outlier_score"] for m in members if m["d"]["outlier_score"]] or [0]
+    conf = ("high" if len(creators) >= 3 and fresh_days is not None and fresh_days <= 14
+            and components["evidence_quality"]["value"] >= 0.8 else
+            "medium" if len(creators) >= 2 or (max(outs) >= 20 and fresh_days is not None and fresh_days <= 14) else "low")
+    if 1 - known_w > 0.15 and conf != "low":
+        conf = {"high": "medium", "medium": "low"}[conf]
+    return {"cat": cat, "arch": arch, "members": members, "creators": creators, "score": score, "conf": conf,
+            "components": components, "newest": newest, "fresh_days": fresh_days, "viewer_notes": vnotes,
+            "trend_notes": tnotes, "related": related.get(cat, [])}
 
 
 def _fill(v: dict, t: dict) -> dict:
@@ -407,10 +418,13 @@ def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[d
         elif c["score"] < min_score:
             why = f"score below {min_score:g}"
         (held.append({**c, "why": why}) if why else ok.append(c))
+    used_targets: set[str] = set()
     for second_round in (False, True):
         for c in ok:
             if any(c is p for p in picked) or len(picked) >= max_ideas:
                 continue
+            if c.get("target") and c["target"]["url"] in used_targets:
+                continue  # two reactions to the same clip is one idea
             if per_cat[c["cat"]] >= (PER_CATEGORY if second_round else 1):
                 continue
             if second_round and c["score"] < min_score + 10:
@@ -418,19 +432,33 @@ def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[d
             if c["cat"] in GAMING and gaming >= max_gaming:
                 continue
             picked.append(c)
+            if c.get("target"):
+                used_targets.add(c["target"]["url"])
             per_cat[c["cat"]] += 1
             gaming += c["cat"] in GAMING
+    # hybrid trial: while the AI layer is new, one validated AI concept may take a free slot past the per-category
+    # limit, so the owner's feedback can compare the two sources (never past max ideas, the gaming cap or a used clip)
+    if len(picked) < max_ideas:
+        for c in ok:
+            if c.get("source") != "ai" or any(c is p for p in picked):
+                continue
+            if (c.get("target") and c["target"]["url"] in used_targets) or (c["cat"] in GAMING and gaming >= max_gaming):
+                continue
+            c["trial"] = True
+            picked.append(c)
+            break
     for c in ok:
         if not any(c is p for p in picked):
-            held.append({**c, "why": "diversity limit (one per category unless it clears a higher bar, gaming cap, "
-                                     "max ideas)"})
+            same = c.get("target") and c["target"]["url"] in used_targets
+            held.append({**c, "why": "same clip as a higher-ranked idea" if same else
+                         "diversity limit (one per category unless it clears a higher bar, gaming cap, max ideas)"})
     picked.sort(key=lambda x: -x["score"])
     return picked, held
 
 
-def build(db) -> dict:
-    now = dt.datetime.now(UTC)
-    g = gather(db, now)
+def build(db, ai_result: dict | None = None, g: dict | None = None, now: dt.datetime | None = None) -> dict:
+    now = now or dt.datetime.now(UTC)
+    g = g or gather(db, now)
     cats, prof = g["cats"], g["prof"]
     slots = seed.get_setting(db, "posting_slots_et") or ["16:00", "19:00"]
     timing = intel.posting_times(db, slots)
@@ -440,6 +468,10 @@ def build(db) -> dict:
     eff = feedback.effects(feedback.active_rows(db, now), now)
     date_key = now.astimezone(ET).date().isoformat()
     specify(cands, g["pool"], now, date_key, eff)
+    if ai_result and ai_result.get("candidates"):
+        lib_titles = {c["variant"]["title"].strip().lower() for c in cands}
+        cands = sorted(cands + [c for c in ai_result["candidates"]
+                                if c["variant"]["title"].strip().lower() not in lib_titles], key=lambda x: -x["score"])
     picked, held = pick(cands, prof.get("content_preferences") or {}, now.astimezone(ET).month)
     topics = culture_topics(g["pool"], g["known"])
     infl = influencer_patterns(db, cats, g["watch"], now)
@@ -462,6 +494,9 @@ def build(db) -> dict:
         "last_posts": _iso(db.scalar(select(func.max(OwnVideoSnapshot.confirmed_until)))),
         "researched_categories": sorted({p["cat"] for p in eligible}),
         "categories_with_original_proof": sorted({c["cat"] for c in cands}),
+        "ai": None if ai_result is None else {k: ai_result.get(k) for k in ("ok", "model", "usd", "error", "rejected", "note")}
+        | {"kept": len(ai_result.get("candidates") or []),
+           "picked": sum(1 for c in picked if c.get("source") == "ai")},
         "feedback": {"votes_used": sum(sum(v.values()) for v in eff["votes"].values()),
                      "formats": {f"{k[0]}/{k[1]}": v for k, v in eff["format"].items()}},
     }
@@ -543,6 +578,9 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
         "concept": v["title"], "category_label": c.get("label", cat), "format": arch["key"], "variant": v["title"],
         "target": cnd.get("target"), "beats": v.get("beats") or [], "differs": v.get("differs"),
         "feedback_applied": cnd.get("feedback_applied") or [], "score_before_feedback": cnd.get("score_before_feedback"),
+        "source": cnd.get("source") or "library", "trial": bool(cnd.get("trial")),
+        "source_label": ("AI concept (Claude), checked against the research" if cnd.get("source") == "ai"
+                         else "Concept library, matched to the research"),
         "record": v["record"], "instructions": v["steps"], "entertainment": arch["entertainment"],
         "why_audience": arch["why_audience"], "why_return": arch["why_return"], "why_fit": why_fit,
         "opportunity": opportunity, "inspiration": proof, "trend_evidence": trend, "influencer_patterns": infl_rows,
@@ -573,7 +611,7 @@ def _idea(run, rank, cnd, g, topics, infl, climbers, timing, date_key) -> RadarI
     evidence += [{"text": x["text"], "label": "measured", "source": "influencer intelligence (not a target)", "ref": x["url"]}
                  for x in b["influencer_patterns"]]
     return RadarIdea(
-        run_id=run.id, rank=rank, category=cnd["cat"], kind="original_format", title=b["concept"][:300],
+        run_id=run.id, rank=rank, category=cnd["cat"], kind="ai_concept" if cnd.get("source") == "ai" else "original_format", title=b["concept"][:300],
         action=b["record"], hook=b["hook"], score=cnd["score"], confidence=cnd["conf"], components=cnd["components"],
         evidence=_jsonable(evidence), hashtags=b["hashtags"], keywords=[k["keyword"] for k in b["keywords"]] or None,
         sound=_sound(cnd["cat"], cnd["arch"], climbers), post_time_et=slot,
@@ -595,5 +633,23 @@ def _jsonable(o):
 
 
 async def build_async() -> dict:
+    """Library ideas always; AI concepts too when the owner has turned the AI layer on (validated, capped)."""
+    from . import ai
     with session_scope() as db:
-        return build(db)
+        on, why = ai.available(db)
+    if not on:
+        with session_scope() as db:
+            res = build(db)
+        return res | {"ai": why}
+    now = dt.datetime.now(UTC)
+    with session_scope() as db:
+        g = gather(db, now)
+        related = _related(db, g["cats"], g["prof"], now)
+        eff = feedback.effects(feedback.active_rows(db, now), now)
+        prefs = g["prof"].get("content_preferences") or {}
+        infl = [{"creator": p["label_name"], "facts": p["facts"], "takeaway": p.get("takeaway")}
+                for p in __import__("jsi.influencers", fromlist=["x"]).all_profiles(db)]
+    ai_result = await ai.concepts_for_today(g, related, now, eff, prefs, session_scope, infl)
+    with session_scope() as db:
+        res = build(db, ai_result=ai_result, g=g, now=now)  # g is plain dicts, safe across sessions
+    return res | {"ai": {k: ai_result.get(k) for k in ("ok", "usd", "error")}}

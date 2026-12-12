@@ -124,4 +124,33 @@ def categories(value):
     return out
 
 
-CHECKS = {"vidiq_plan": plan, "audience_profile": profile, "categories": categories}
+AI_MODELS = {"claude-haiku-5-5", "claude-sonnet-5-5"}
+
+
+def ai_engine(value):
+    """Owner switch + dollar caps for the AI layer. Caps are hard-limited to keep it inside the app budget."""
+    if not isinstance(value, dict):
+        raise Invalid("ai_engine must be an object")
+    unknown = set(value) - {"enabled", "model", "ideas_model", "monthly_usd_cap", "daily_usd_cap", "max_ideas"}
+    if unknown:
+        raise Invalid(f"unknown ai_engine field(s): {', '.join(sorted(unknown))}")
+    out = {}
+    if "enabled" in value:
+        if not isinstance(value["enabled"], bool):
+            raise Invalid("enabled must be true or false")
+        out["enabled"] = value["enabled"]
+    for k in ("model", "ideas_model"):
+        if k in value:
+            if value[k] not in AI_MODELS:
+                raise Invalid(f"{k} must be one of {', '.join(sorted(AI_MODELS))}")
+            out[k] = value[k]
+    if "monthly_usd_cap" in value:
+        out["monthly_usd_cap"] = _num(value["monthly_usd_cap"], 0, 5, "monthly_usd_cap")
+    if "daily_usd_cap" in value:
+        out["daily_usd_cap"] = _num(value["daily_usd_cap"], 0, 1, "daily_usd_cap")
+    if "max_ideas" in value:
+        out["max_ideas"] = int(_num(value["max_ideas"], 0, 5, "max_ideas"))
+    return out
+
+
+CHECKS = {"vidiq_plan": plan, "audience_profile": profile, "categories": categories, "ai_engine": ai_engine}

@@ -34,7 +34,7 @@ def snapshot(i: RadarIdea) -> dict:
     d = i.details or {}
     return {"title": i.title, "record": d.get("record") or i.action, "hook": i.hook, "caption": d.get("caption"),
             "category": i.category, "format": d.get("format"), "variant": d.get("variant"),
-            "target": d.get("target"), "score": i.score, "run_id": i.run_id,
+            "target": d.get("target"), "score": i.score, "run_id": i.run_id, "source": d.get("source") or "library",
             "inspiration": [p.get("url") for p in (d.get("inspiration") or [])][:5]}
 
 
@@ -106,7 +106,13 @@ def adjust(score: float, cat: str, fmt_key: str, eff: dict) -> tuple[float, list
 def summary(db) -> dict:
     rows = active_rows(db)
     eff = effects(rows)
-    return {"votes": len(rows), "by_kind": dict(Counter(r.kind for r in rows)),
+    by_source: dict[str, Counter] = defaultdict(Counter)
+    for r in rows:
+        by_source[(r.snapshot or {}).get("source") or "library"][r.kind] += 1
+    rates = {src: {"votes": sum(c.values()), "would_record": c.get("would_record", 0),
+                   "rate": round(c.get("would_record", 0) / sum(c.values()), 2) if sum(c.values()) else None}
+             for src, c in by_source.items()}
+    return {"votes": len(rows), "by_kind": dict(Counter(r.kind for r in rows)), "by_source": rates,
             "formats": {f"{k[0]}/{k[1]}": v for k, v in eff["format"].items()},
             "categories": eff["category"], "already_done": sorted(eff["done_titles"])}
 

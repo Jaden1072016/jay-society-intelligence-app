@@ -465,7 +465,7 @@ def creator_videos(cid: int, owner: Owner = Depends(require_owner), db: Session 
 
 
 # ------------------------------------------------------------------------------ settings
-EDITABLE = {"audience_profile", "categories", "posting_slots_et", "feasibility", "vidiq_plan", "activity_hours_tz",
+EDITABLE = {"ai_engine", "audience_profile", "categories", "posting_slots_et", "feasibility", "vidiq_plan", "activity_hours_tz",
             "media_processing_enabled"}
 
 

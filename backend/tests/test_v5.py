@@ -153,3 +153,67 @@ def test_feedback_api_records_learns_and_undoes():
     assert c.get("/api/feedback").json()["summary"]["votes"] == 0
     with session_scope() as db:
         assert db.get(IdeaFeedback, fid).active is False and db.get(RadarIdea, iid).status == "new"
+
+
+# ------------------------------------------------------------------------------- hybrid AI layer
+def _proto():
+    return json.load(open("tests/fixtures/ai_concepts_prototype_2026-12-12.json"))["concepts"]
+
+
+def test_ai_layer_is_off_by_default():
+    from jsi import ai
+    with session_scope() as db:
+        seed.run(db)
+        on, why = ai.available(db)
+    assert on is False and ("ANTHROPIC_API_KEY" in why or "turned off" in why)
+
+
+def test_ai_concepts_are_validated_against_the_research():
+    from jsi import ai
+    g, cands = _cached()
+    payload, ids = ai.ideas_payload(g, NOW, [], [])
+    assert payload["proof"] and all(p["id"] in ids for p in payload["proof"])
+    eff = feedback.effects([], NOW)
+    prefs = seed.AUDIENCE_PROFILE["content_preferences"]
+    good = _proto()
+    ok, bad = ai.validate(good, g, ids, {}, NOW, eff, prefs)
+    assert len(ok) == 4 and not bad and all(c["source"] == "ai" for c in ok)
+    react = next(c for c in ok if c["target"])
+    assert "balloonclips2025" in react["target"]["url"] and "coach" in react["target"]["angle"]
+    bogus = [dict(good[0], proof_ids=[999]), dict(good[0], category="astrology"),
+             dict(good[2], target_id=36),  # an original small creator's video is not roast material
+             dict(good[0], category="dance"),  # proof is from another category
+             dict(good[0], proof_ids=[21])]  # a culture clip cannot be proof
+    ok2, bad2 = ai.validate(bogus, g, ids, {}, NOW, eff, prefs)
+    assert not ok2 and len(bad2) == 5
+    done = feedback.effects([_fb("already_done", "rizz", "ai", good[0]["title"])], NOW)
+    ok3, bad3 = ai.validate([good[0]], g, ids, {}, NOW, done, prefs)
+    assert not ok3 and "already done" in bad3[0]["why"]
+
+
+def test_hybrid_pick_keeps_one_idea_per_clip_and_gives_ai_one_trial_slot():
+    from jsi import ai
+    g, cands = _cached()
+    _, ids = ai.ideas_payload(g, NOW, [], [])
+    ok, _ = ai.validate(_proto(), g, ids, {}, NOW, feedback.effects([], NOW), seed.AUDIENCE_PROFILE["content_preferences"])
+    radar.specify(cands, g["pool"], NOW, "2026-12-12")
+    picked, held = radar.pick(sorted(cands + ok, key=lambda x: -x["score"]), seed.AUDIENCE_PROFILE["content_preferences"], 12)
+    urls = [p["target"]["url"] for p in picked if p.get("target")]
+    assert len(urls) == len(set(urls)) == 1
+    assert len(picked) <= 5 and sum(1 for p in picked if p.get("source") == "ai") == 1
+    assert any("same clip" in h["why"] for h in held)
+
+
+def test_ai_cost_math_and_settings_limits():
+    from jsi import ai, validate
+    assert abs(ai.cost_usd("claude-haiku-5-5", {"input_tokens": 1_000_000, "output_tokens": 1_000_000}) - 0.60) < 1e-9
+    assert ai.cost_usd("claude-haiku-5-5", {"cache_read_input_tokens": 1_000_000}) < 0.011
+    e = ai.estimate()
+    assert e["ideas_per_month"] < 0.5 and e["classify_1000"] < 0.15
+    assert validate.ai_engine({"enabled": True, "monthly_usd_cap": 2}) == {"enabled": True, "monthly_usd_cap": 2}
+    for bad in ({"monthly_usd_cap": 50}, {"model": "gpt-5"}, {"surprise": 1}, {"enabled": "yes"}):
+        try:
+            validate.ai_engine(bad)
+            raise AssertionError(bad)
+        except validate.Invalid:
+            pass
