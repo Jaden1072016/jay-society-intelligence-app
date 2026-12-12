@@ -105,6 +105,29 @@ Status: the Daily Content Radar is **not complete**. It stays open until all ten
 | Draft captions for uploads | 🟡 still generic (category keyword) unless the package starts from a radar idea; start packages from an idea |
 | Storage | 🔒 still temporary until you approve a small Railway volume |
 
+## V6: AI across the app, persistent storage, production demonstration (2026-12-12)
+Approved: Anthropic API at most $2/month; 5 GB volume within $15/month total.
+
+| Item | Status |
+|---|---|
+| AI core: per-task token limits, worst-case reservation under a row lock, settled real cost, call ledger, answer cache, cached creator brief | ✅ tested (40 concurrent calls stay under the cap) |
+| Full context: ideal viewer, brand preferences, categories, watchlist, 25 own posts with views vs usual, lab verdicts, feedback, taste memo | ✅ |
+| Originality classification: AI read merged with the rules by fixed rules (influencer stays influencer; AI overrides only when sure) | ✅ |
+| Ideal-viewer alignment: 50% vidIQ audience + 50% AI viewer fit, still capped | ✅ |
+| Cultural/comedic context, angle, captions (Humanized), SEO flags on every idea | ✅ |
+| Compare mode → full mode after feedback validation (deterministic gate) | ✅ tested both modes |
+| Inspiration interpretation (category validated, fit clamped) | ✅ code; ⏳ real link queued, runs when vidIQ credits allow |
+| Pre-post check: measured checks + AI review of 4 keyframes | ✅ tested with a real ffmpeg video |
+| Performance review (claims without real post ids dropped), taste memo, lab readings (contradictions replaced), creator readings | ✅ tested |
+| Frontend: AI page, AI read on ideas, inspiration reading, lab reading, pre-post check, storage bar, storage warning on Today | ✅ build passes, 390 px phone checked locally |
+| Mobile layout: cards overflowed the phone width (grid children without `min-width: 0`, unbreakable URLs) | ✅ fixed: every page fits 390 px |
+| Persistent volume, retention rules, capacity warnings, temp cleanup, never auto-delete originals | ✅ deployed, maintenance runs at start |
+| Production Studio self-test with real footage | ⏳ first run found a real bug: 4K render killed at the 1 GB memory limit; fixed (thread caps, 783 → 409 MB); rerun pending |
+| AI in production | ⏳ waits for the owner's `ANTHROPIC_API_KEY` |
+| Owner phone check of feedback buttons, AI reads, uploads | ⏳ owner |
+
+**Not complete.** The app is not marked complete until the self-test, AI in production and the inspiration test have been demonstrated.
+
 ## Phases 3-7
 | Phase | Item | Status |
 |---|---|---|
@@ -129,7 +152,7 @@ Status: the Daily Content Radar is **not complete**. It stays open until all ten
 | 7 | Attribution: impression-source shares, early vs recent, correlation with wins | ✅ |
 
 ## Test results (latest)
-- **Backend:** 157 passed (2026-12-12, radar 5 + V2 audit fixes). Earlier: 140 passed (research intelligence V4). Earlier: 116 passed (radar 3). Earlier: 108 passed (after Phases 3–7). Earlier: 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
+- **Backend:** 171 passed (2026-12-12, V6: AI layer, storage, self-test). Earlier: 157 passed (radar 5 + V2 audit fixes). Earlier: 140 passed (research intelligence V4). Earlier: 116 passed (radar 3). Earlier: 108 passed (after Phases 3–7). Earlier: 77 passed (pytest, Postgres 16). Covers security units, data normalizers on real TikTok response shapes, budget caps and race, radar end-to-end, collector idempotency, OAuth state binding, expiry and single use, single-flight refresh, access control on every data route, CSRF, rate limit, handle validation, static path traversal, security headers.
 - **Frontend:** TypeScript strict and `next build` pass. Mobile screenshots checked.
 - **Bugs found and fixed by tests:**
   - Failed logins were rolled back, so the rate limiter never triggered.

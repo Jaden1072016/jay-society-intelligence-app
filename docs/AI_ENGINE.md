@@ -1,8 +1,10 @@
 # Hybrid AI + math recommendation engine (investigation, 2026-12-12)
 
-Status: **built and tested, switched off.** It needs `ANTHROPIC_API_KEY` on Railway, which means opening a paid
-Anthropic API account. That is a purchase, so it waits for the owner's approval. After that the owner turns it on in
-Settings (`ai_engine.enabled`).
+Status (V6): **approved at $2/month, built across the app, waiting for the owner's `ANTHROPIC_API_KEY`.** The owner
+turns it on in More → AI. The AI now assists ten tasks (see RUNBOOK → AI layer); the math stays deterministic.
+Budget enforcement: per-task token limits, a worst-case reservation under a row lock before every call, real cost
+settled from token counts, a cached creator brief and an answer cache. The sections below are the original
+investigation.
 
 ## How it works
 
@@ -32,7 +34,7 @@ Its hashtags and keywords go through the same SEO checks as library ideas.
 
 **Guardrails:**
 - Off by default.
-- Dollar caps: $2 a month and $0.30 a day by default. The settings refuse anything above $5 a month or $1 a day.
+- Dollar caps: $2 a month (the approved maximum) and $0.30 a day by default. The settings refuse anything above $2 a month or $0.50 a day.
 - Every call is logged with its token counts and cost, never its content.
 - Prompt caching is on, and output is structured JSON, so it parses reliably.
 - Refusals and cut-off answers are handled. The library ideas always stand on their own.
