@@ -86,6 +86,19 @@ def _check_previous() -> dict | None:
         return {"previous_run_at": prev.get("at"), "files": found, "all_kept": all(x["still_there"] for x in found)}
 
 
+def _archive_leftovers() -> None:
+    """A test package from an interrupted run is archived (its original stays stored, like every original)."""
+    from .models import ContentPackage
+    from .studio import packages as P
+    with session_scope() as db:
+        for p in db.scalars(select(ContentPackage).where(ContentPackage.title.like("SELF-TEST%"),
+                                                         ContentPackage.state != "archived")):
+            try:
+                P.move(p, "archived", "system", "self-test leftover")
+            except P.TransitionError:
+                p.state = "archived"
+
+
 def _session() -> tuple[str, str, object]:
     token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
     with session_scope() as db:
@@ -122,6 +135,7 @@ async def run() -> dict:
     if not media.available():
         step("ffmpeg", False, error="ffmpeg missing")
         return report
+    _archive_leftovers()
     token, csrf, sid = _session()
     with session_scope() as db:
         was_on = bool(seed.get_setting(db, "media_processing_enabled"))
@@ -162,6 +176,7 @@ async def run() -> dict:
                 return report
             up = r.json()
             pid, aid = up["package_id"], up["asset"]["id"]
+            report["files"] = [{"asset_id": aid, "kind": "upload"}]
             await api.patch(f"/api/studio/packages/{pid}", json={"title": "SELF-TEST · not for posting"})
 
             r = await api.post(f"/api/studio/assets/{aid}/analyze")
@@ -215,7 +230,7 @@ async def run() -> dict:
 
             r = await api.post(f"/api/studio/packages/{pid}/archive")
             step("archive", r.status_code == 200, status=r.status_code)
-            report["files"] = [{"asset_id": up["asset"]["id"], "kind": "upload"}, {"asset_id": rnd["id"], "kind": "render"}]
+            report["files"].append({"asset_id": rnd["id"], "kind": "render"})
     except Exception as e:  # noqa: BLE001
         step("error", False, error=type(e).__name__, detail=str(e)[:200])
     finally:

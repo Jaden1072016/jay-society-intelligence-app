@@ -278,6 +278,18 @@ def silence_cut_segments(start: float, end: float, silences: list[tuple[float, f
 
 
 # ------------------------------------------------------------------------------- render
+THREADS = 2
+
+
+def render_error(code: int, stderr: str) -> str:
+    """A readable reason: a killed process (usually out of memory) prints no error line of its own."""
+    if code < 0 or code in (137, 139):
+        return f"Render failed: FFmpeg was stopped by the system (code {code}), most likely out of memory"
+    lines = [ln.strip() for ln in stderr.splitlines()
+             if any(w in ln for w in ("Error", "error", "Invalid", "No such", "not supported", "failed"))]
+    return f"Render failed (code {code}): " + ("; ".join(lines[-3:]) or stderr[-300:])
+
+
 def build_render_cmd(src: Path, dst: Path, spec: dict, info: dict) -> list[str]:
     start, end = float(spec.get("start_s") or 0), float(spec.get("end_s") or info["duration"])
     segs = spec.get("segments") or [(start, end)]
@@ -316,8 +328,12 @@ def build_render_cmd(src: Path, dst: Path, spec: dict, info: dict) -> list[str]:
     if info.get("has_audio"):
         parts.append("[ac]" + (",".join(af) if af else "anull") + "[aout]")
         maps += ["-map", "[aout]", "-c:a", "aac", "-b:a", "160k"]
-    return ["ffmpeg", "-hide_banner", "-y", "-i", str(src), "-filter_complex", ";".join(parts), *maps,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-movflags", "+faststart", str(dst)]
+    # Thread pools are capped: ffmpeg/x264 size them to the CPUs they can see (many on a shared host), and each
+    # thread holds frame buffers. Uncapped, a 4K source can exceed the app's 1 GB memory limit and get killed.
+    return ["ffmpeg", "-hide_banner", "-y", "-threads", str(THREADS), "-i", str(src),
+            "-filter_complex_threads", "1", "-filter_complex", ";".join(parts), *maps,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-threads", str(THREADS),
+            "-x264-params", "rc-lookahead=20", "-movflags", "+faststart", str(dst)]
 
 
 def render(src: Path, dst: Path, spec: dict, info: dict) -> dict:
@@ -326,5 +342,5 @@ def render(src: Path, dst: Path, spec: dict, info: dict) -> dict:
         raise ValueError("Renders are limited to 3 minutes")
     r = _run(build_render_cmd(src, dst, spec, info), timeout=1200)
     if r.returncode != 0 or not dst.exists():
-        raise RuntimeError("Render failed: " + (r.stderr or "")[-300:])
+        raise RuntimeError(render_error(r.returncode, r.stderr or ""))
     return probe(dst)

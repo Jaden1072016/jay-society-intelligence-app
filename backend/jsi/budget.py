@@ -36,10 +36,12 @@ def ensure_budget(db: Session, provider: str) -> Budget:
     b = db.get(Budget, provider)
     if b is None:
         s = get_settings()
-        b = Budget(provider=provider, monthly_cap=s.vidiq_monthly_credit_cap, daily_cap=s.vidiq_daily_credit_cap,
-                   per_call_max=s.vidiq_per_call_max, enabled=True)
-        db.add(b)
-        db.flush()
+        # several requests can arrive at once on a fresh database: insert-if-absent instead of a racing INSERT
+        from sqlalchemy.dialects.postgresql import insert
+        db.execute(insert(Budget).values(provider=provider, monthly_cap=s.vidiq_monthly_credit_cap,
+                                         daily_cap=s.vidiq_daily_credit_cap, per_call_max=s.vidiq_per_call_max,
+                                         enabled=True).on_conflict_do_nothing(index_elements=["provider"]))
+        b = db.get(Budget, provider)
     return b
 
 

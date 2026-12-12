@@ -60,12 +60,13 @@ def cost_usd(model: str, usage: dict) -> float:
 def _ensure_budget(db, cfg: dict):
     b = db.get(budget.Budget, PROVIDER)
     monthly, daily = int(cfg["monthly_usd_cap"] * 1000), int(cfg["daily_usd_cap"] * 1000)
-    if b is None:
-        b = budget.Budget(provider=PROVIDER, monthly_cap=monthly, daily_cap=daily, per_call_max=PER_CALL_MAX_MILLS,
-                          enabled=True)
-        db.add(b)
-    else:
-        b.monthly_cap, b.daily_cap, b.per_call_max = monthly, daily, PER_CALL_MAX_MILLS
+    if b is None:  # insert-if-absent: concurrent first calls must not collide
+        from sqlalchemy.dialects.postgresql import insert
+        db.execute(insert(budget.Budget).values(provider=PROVIDER, monthly_cap=monthly, daily_cap=daily,
+                                                per_call_max=PER_CALL_MAX_MILLS, enabled=True)
+                   .on_conflict_do_nothing(index_elements=["provider"]))
+        b = db.get(budget.Budget, PROVIDER)
+    b.monthly_cap, b.daily_cap, b.per_call_max = monthly, daily, PER_CALL_MAX_MILLS
     db.flush()
     return b
 

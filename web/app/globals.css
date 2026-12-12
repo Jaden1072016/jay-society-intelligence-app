@@ -166,6 +166,10 @@ details.card summary { cursor: pointer; color: var(--text-2); }
 .cols { display: grid; grid-template-columns: 1fr; gap: 0 14px; }
 .cols > .card, .cols > .empty { margin-bottom: 12px; }
 .split { display: grid; grid-template-columns: 1fr; gap: 0 14px; }
+/* grid children may shrink below their longest word or table; long content wraps or scrolls inside the card */
+.cols > *, .split > *, .brief > *, .grow { min-width: 0; }
+.card { overflow-wrap: anywhere; }
+.card table { display: block; overflow-x: auto; }
 .badge { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--text-2); white-space: nowrap; }
 .badge.ok { color: #8fd3a5; border-color: #2c5a3c; }
 .badge.warn { color: #f0c66e; border-color: #5f4c22; }
@@ -239,3 +243,7 @@ video.preview { width: 100%; max-height: 70vh; background: #000; border-radius: 
 .meter > span.warn { background: #f2c94c; }
 .meter > span.full { background: #eb5757; }
 .ai-read { border-left: 3px solid #553070; padding-left: 10px; }
+a { overflow-wrap: anywhere; }
+.seg { max-width: 100%; overflow-x: auto; }
+.seg button { white-space: nowrap; }
+.list > li { min-width: 0; overflow-wrap: anywhere; }
