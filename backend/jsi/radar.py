@@ -101,15 +101,23 @@ def _base_verb(w: str) -> str:
     return w
 
 
+_SUBJECT = (r"^(?:A|An|The)\s+(?:(?:popular|young|male|female|content|twitch|kick|tiktok|gaming|small|black|black-owned)\s+)*"
+            r"(?:creator|streamer|player|user|person|man|woman|guy|girl|gamer|host|influencer|comedian|tiktoker)\s+")
+
+
 def _you(concept: str | None) -> str:
-    """vidIQ describes someone else's video ("A creator reacts to..."); turn it into an instruction for you."""
+    """vidIQ describes someone else's video ("A creator reacts to..."); turn it into an instruction for you.
+    Only rewrites when the subject is followed by a present-tense verb ("reacts", "shares"); anything else is
+    kept as a description of the inspiration video."""
     c = (concept or "").strip()
-    m = re.match(r"^(?:A|An|The)\s+(?:popular\s+|young\s+|male\s+|female\s+)?(?:creator|streamer|player|user|person|man|woman|gamer|host)\s+"
-                 r"(\w+)(\s+and\s+(\w+))?", c, flags=re.I)
-    if m:
+    m = re.match(_SUBJECT + r"(\w+)(\s+and\s+(\w+))?", c, flags=re.I)
+    if m and re.search(r"[a-z]s$", m.group(1)) and not m.group(1).lower().endswith(("ss", "ous", "us")):
         verbs = "You " + _base_verb(m.group(1)) + (f" and {_base_verb(m.group(3))}" if m.group(3) else "")
         c = verbs + c[m.end():]
         c = re.sub(r"^(You \w+\s+to)\s+and\s+(\w+)", lambda x: f"{x.group(1)} and {_base_verb(x.group(2))}", c)
+        c = re.sub(r"\b(?:himself|herself|themself)\b", "yourself", c)
+        c = re.sub(r"\b(?:his|her|their) own\b", "your own", c)
+        c = re.sub(r"\b(where|when|as|after|while|because|until|so) (?:he|she)\b", r"\1 you", c)
     return c[:1].upper() + c[1:] if c else c
 
 

@@ -203,3 +203,12 @@ def test_short_url_validation():
     assert research.valid_short_url("https://vm.tiktok.com/ZMabc123/")
     assert not research.valid_short_url("https://evil.example.com/@a/video/1")
     assert not research.valid_short_url("javascript:alert(1)")
+
+
+def test_idea_titles_are_rewritten_as_instructions_only_when_safe():
+    from jsi.radar import _you
+    assert _you("A female streamer reacts to a clip of herself playing GTA.") == "You react to a clip of yourself playing GTA."
+    assert _you("A content creator displays a split-screen reaction.") == "You display a split-screen reaction."
+    assert _you("A creator shares a story where he tried to flirt.") == "You share a story where you tried to flirt."
+    # no present-tense verb after the subject: keep the description as written
+    assert _you("A streamer clip showcasing a funny exchange.") == "A streamer clip showcasing a funny exchange."
