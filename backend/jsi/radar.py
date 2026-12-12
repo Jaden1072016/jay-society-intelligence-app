@@ -437,7 +437,8 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
     trunc = set().union(*(seo.truncated_tags(m["d"].get("caption")) for m in members))
     tags, dropped_tags = seo.clean_hashtags(cand, idea_text, idea_vocab, known, trunc)
     # keywords are judged against the idea itself only, not the whole category's vocabulary
-    kw_vocab = seo.vocab(idea_text, v.get("tags", []))
+    kw_text = " ".join([v["title"], " ".join(v.get("keywords", []))])
+    kw_vocab = seo.vocab(kw_text, v.get("tags", []))
     kw_measured, dropped_kw = seo.clean_keywords(cnd.get("related", []), idea_text, kw_vocab, known)
     kw_ai, dropped_ai = seo.clean_keywords([k for k in v.get("keywords", []) if k.lower() not in
                                             (x.lower() for x in kw_measured)], idea_text, kw_vocab, known)
@@ -461,7 +462,7 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
         trend.append({"text": "What this audience is clipping and reposting in this category right now: " + "; ".join(
             f"{t['topic']} ({t['videos']} videos, best {t['best_outlier']:g}x)" for t in topics[:3])
             + ". Use as talking points or reaction material, not as a format to copy.",
-            "examples": [u for t in topics[:3] for u in t["examples"][:1]], "label": "culture signal"})
+            "examples": list(dict.fromkeys(u for t in topics[:3] for u in t["examples"][:1])), "label": "culture signal"})
     trend += [{"text": n, "label": "measured"} for n in cnd["trend_notes"]]
     if kw_measured:
         trend.append({"text": "People are searching: " + ", ".join(kw_measured[:3]), "label": "measured"})

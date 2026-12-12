@@ -182,3 +182,15 @@ def test_every_library_archetype_is_complete():
                 for k in ("title", "record", "hook", "steps", "caption", "keywords", "tags"):
                     assert v.get(k), (cat, a["key"], k)
                 assert all(seo.TAG_RE.match(t) for t in v["tags"])
+
+
+def test_related_searches_must_describe_the_idea_not_the_category():
+    """Production regression 2026-12-12: 'reaction time' and 'rizz lines' passed on category words."""
+    g, now = _gathered()
+    cands = radar.candidates(g, {"reactions": ["reaction time", "Reacting to"], "rizz": ["rizz lines", "rizz", "dating skit"],
+                                 "gta": ["gta rp gaming laptop", "gta rp funny moments"]}, now)
+    picked, _ = radar.pick(cands, seed.AUDIENCE_PROFILE["content_preferences"], 12)
+    kws = {c["arch"]["key"]: [k["keyword"] for k in radar.brief(c, g, [], [], "2026-12-12")["keywords"]] for c in picked}
+    assert "reaction time" not in kws["transformative_commentary"]
+    assert "rizz lines" not in kws["dating_skit"] and "rizz" not in kws["dating_skit"]
+    assert "gta rp gaming laptop" not in kws["rp_self_react"] and "gta rp funny moments" in kws["rp_self_react"]
