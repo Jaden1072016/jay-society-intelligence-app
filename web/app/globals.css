@@ -79,6 +79,7 @@ details.card summary { cursor: pointer; color: var(--text-2); }
 .label-measured { color: #8fd3a5; border-color: #2c5a3c; }
 .label-estimated { color: #9cc7f5; border-color: #2a4b70; }
 .label-hypothesis { color: #f0c66e; border-color: #5f4c22; }
+.label-test { color: #f0c66e; border-color: #5f4c22; }
 .label-missing { opacity: .6; }
 .label-unknown { opacity: .6; }
 .label-inferred { color: #c9b3f5; border-color: #4a3a70; }
@@ -228,3 +229,6 @@ video.preview { width: 100%; max-height: 70vh; background: #000; border-radius: 
 .ticks li::marker { content: "✓  "; color: #5fd6a3; }
 .brief .kv { margin: 0; }
 @media (min-width: 960px) { .brief { grid-template-columns: 1fr 1fr; } .brief .kv, .brief-sec:has(.comps) { grid-column: 1 / -1; } }
+
+.feedback { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.feedback .btn { font-size: 12px; }

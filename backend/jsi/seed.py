@@ -247,6 +247,8 @@ def run(db: Session) -> dict:
         c.followers, c.followers_at = SETUP_VERIFIED[c.handle], check
         c.notes = ((c.notes or "") + "\n2026-12-11: confirmed via vidIQ during setup").strip()
     db.flush()
+    from . import influencers
+    added["influencer_rows_imported"] = influencers.import_saved(db)
     return added
 
 

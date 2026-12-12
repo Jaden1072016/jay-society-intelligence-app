@@ -194,7 +194,7 @@ def test_radar_without_research_returns_no_filler():
     assert res["researched"] == 0 and res["speculative"] == 0 and res["ideas"] == 0
     with session_scope() as db:
         run = db.scalars(select(RadarRun)).one()
-        assert run.algorithm_version == "radar-4" and run.timing["experiment_slots_et"] == ["16:00", "19:00"]
+        assert run.algorithm_version == "radar-5" and run.timing["experiment_slots_et"] == ["16:00", "19:00"]
         assert db.scalars(select(RadarIdea)).all() == []
 
 

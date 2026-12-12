@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
-from . import classify, concepts, fit, intel, seed, seo
+from . import classify, concepts, feedback, fit, intel, seed, seo, targets
 from .db import session_scope
 from .models import (
     AccountDaily, BreakoutPost, CompetitorVideoSnapshot, Creator, HashtagSnapshot, OwnVideoSnapshot, RadarIdea, RadarRun,
@@ -35,7 +35,7 @@ from .models import (
 
 ET = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
-VERSION = "radar-4"
+VERSION = "radar-5"
 EVIDENCE_DAYS = 30
 MIN_OUTLIER = 3.0
 SMALL = 100_000
@@ -193,16 +193,9 @@ def influencer_patterns(db, cats: dict, watch: dict[str, str], now: dt.datetime)
     """Watchlist creators' own recent videos that touch a category, relative to that creator's own recent median."""
     if not watch:
         return {}
-    rows = db.scalars(select(CompetitorVideoSnapshot).where(
-        CompetitorVideoSnapshot.creator_handle.in_(list(watch)),
-        CompetitorVideoSnapshot.observed_at >= now - dt.timedelta(days=45))).all()
-    latest: dict[str, CompetitorVideoSnapshot] = {}
-    for r in rows:
-        if r.video_id not in latest or r.observed_at > latest[r.video_id].observed_at:
-            latest[r.video_id] = r
-    by_creator = defaultdict(list)
-    for r in latest.values():
-        by_creator[r.creator_handle].append(r)
+    from . import influencers
+    # only the creators' own posts (their profile, URL on their handle); never clip pages about them
+    by_creator = influencers.latest_rows(db, list(watch), days=45)
     out: dict[str, list[dict]] = defaultdict(list)
     for h, vs in by_creator.items():
         views = [v.views for v in vs if v.views]
@@ -337,6 +330,63 @@ def candidates(g: dict, related: dict, now: dt.datetime) -> list[dict]:
     return out
 
 
+def _fill(v: dict, t: dict) -> dict:
+    """Variant text with the target's specifics filled in."""
+    vals = {"subject": t["short"], "views": _short(t["views"]), "handle": t["handle"], "what": t["what"], "url": t["url"]}
+    out = dict(v)
+    for k in ("title", "record", "hook"):
+        if v.get(f"{k}_t"):
+            out[k] = v[f"{k}_t"].format(**vals)
+    kw, tags = targets.KIND_SEO.get(t["kind"], (None, None))
+    if kw:
+        out["keywords"], out["tags"] = kw, tags
+    return out
+
+
+def specify(cands: list[dict], pool: list[dict], now: dt.datetime, date_key: str, eff: dict | None = None) -> None:
+    """Pick each candidate's variant (rotated by date), attach a specific reaction target where the format needs one,
+    and apply the owner's feedback. Sets cnd['variant'], cnd['target'], cnd['hold'] (a reason, or None)."""
+    eff = eff or feedback.effects([], now)
+    used: set[str] = set()
+    tlist = targets.candidates(pool, now)
+    for c in sorted(cands, key=lambda x: -x["score"]):
+        arch = c["arch"]
+        c["hold"], c["target"], c["feedback_applied"] = None, None, []
+        order = sorted(arch["variants"], key=lambda v: v is not concepts.variant(arch, date_key))  # today's first
+        order = [v for v in order if v["title"].strip().lower() not in eff["done_titles"]]
+        if (c["cat"], arch["key"]) in eff["done_formats"] and not order:
+            c["hold"] = "you marked this format as already done"
+        if not order:
+            c["hold"] = c["hold"] or "you marked every version of this format as already done"
+            c["variant"] = arch["variants"][0]
+            continue
+        if arch.get("needs_target"):
+            pick_v = pick_t = None
+            for v in order:
+                t = next((t for t in tlist if t["kind"] in v.get("target_kinds", []) and t["url"] not in used), None)
+                if t:
+                    pick_v, pick_t = v, targets.describe(t)
+                    break
+            if not pick_t:
+                c["hold"] = "no fresh, specific video to react to in the research (a generic reaction idea is filler)"
+                c["variant"] = order[0]
+                continue
+            filled = _fill(pick_v, pick_t)
+            if filled["title"].strip().lower() in eff["done_titles"]:
+                c["hold"] = "you already did this one"
+            used.add(pick_t["url"])
+            c["variant"], c["target"] = filled, pick_t
+        else:
+            c["variant"] = order[0]
+        new, notes = feedback.adjust(c["score"], c["cat"], arch["key"], eff)
+        if notes:
+            c["score_before_feedback"], c["score"], c["feedback_applied"] = c["score"], new, notes
+        if (c["cat"], arch["key"]) in eff["wrong_audience"] and c["conf"] == "high":
+            c["conf"] = "medium"
+            c["feedback_applied"].append("confidence lowered: you said this format reached the wrong audience")
+    cands.sort(key=lambda x: -x["score"])
+
+
 def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[dict]]:
     """Diversity + quality bar. Returns (picked, held back with the reason)."""
     max_ideas = int(prefs.get("max_ideas", 5))
@@ -346,7 +396,9 @@ def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[d
     picked, held, ok, per_cat, gaming = [], [], [], Counter(), 0
     for c in cands:
         why = None
-        if not concepts.in_season(c["arch"], month):
+        if c.get("hold"):
+            why = c["hold"]
+        elif not concepts.in_season(c["arch"], month):
             why = "out of season"
         elif c["components"]["originality"]["value"] < min_orig:
             why = f"originality below {min_orig:g}"
@@ -385,6 +437,9 @@ def build(db) -> dict:
     videos = intel.own_video_table(db)
     climbers = intel.sound_climbers(db, limit=30)
     cands = candidates(g, _related(db, cats, prof, now), now)
+    eff = feedback.effects(feedback.active_rows(db, now), now)
+    date_key = now.astimezone(ET).date().isoformat()
+    specify(cands, g["pool"], now, date_key, eff)
     picked, held = pick(cands, prof.get("content_preferences") or {}, now.astimezone(ET).month)
     topics = culture_topics(g["pool"], g["known"])
     infl = influencer_patterns(db, cats, g["watch"], now)
@@ -407,13 +462,15 @@ def build(db) -> dict:
         "last_posts": _iso(db.scalar(select(func.max(OwnVideoSnapshot.confirmed_until)))),
         "researched_categories": sorted({p["cat"] for p in eligible}),
         "categories_with_original_proof": sorted({c["cat"] for c in cands}),
+        "feedback": {"votes_used": sum(sum(v.values()) for v in eff["votes"].values()),
+                     "formats": {f"{k[0]}/{k[1]}": v for k, v in eff["format"].items()}},
     }
     run = RadarRun(date_et=date_et, inputs=inputs, timing=_jsonable(timing), algorithm_version=VERSION)
     db.add(run)
     db.flush()
     for rank, cnd in enumerate(picked, 1):
         db.add(_idea(run, rank, cnd, g, topics.get(cnd["cat"], []), infl.get(cnd["cat"], []), climbers, timing,
-                     date_et.isoformat()))
+                     date_key))
     return {"run_id": run.id, "ideas": len(picked), "researched": len(picked), "speculative": 0,
             "eligible_breakouts": len(eligible), "rejected": g["rejected"], "engines": dict(engines),
             "held_back": len(held), "date_et": date_et.isoformat()}
@@ -423,16 +480,22 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
     """Everything the owner needs to make the video (pure: used by the radar and by offline acceptance tests)."""
     cat, arch, members = cnd["cat"], cnd["arch"], cnd["members"]
     c = g["cats"][cat]
-    v = concepts.variant(arch, date_key)
+    v = cnd.get("variant") or concepts.variant(arch, date_key)
     known = g["known"]
     idea_text = " ".join([v["title"], v["record"], v["hook"], " ".join(v["steps"]), v["caption"], c.get("label", ""),
                           " ".join(v.get("keywords", []))])
+    tgt = cnd.get("target")
+    if tgt:  # the clip being reacted to is part of what this video is about
+        idea_text += f" {tgt.get('subject') or ''} {tgt.get('caption') or ''}"
     idea_vocab = seo.vocab(idea_text, c.get("include_terms", []), c.get("seeds", []), v.get("tags", []))
     # hashtags: the library's core tags + complete tags the proof videos used; every one must be about this video
     cand = [{"tag": f"#{t}", "posts": None, "views": None, "size": "core (AI-suggested)"} for t in v.get("tags", [])]
     used = Counter(t for m in members for t in seo.caption_tags(m["d"].get("caption")))
     cand += [{"tag": f"#{t}", "posts": None, "views": None, "size": f"used by {n} proof video(s)"}
              for t, n in used.most_common(10)]
+    if tgt:
+        cand += [{"tag": f"#{t}", "posts": None, "views": None, "size": "used by the clip you react to"}
+                 for t in seo.caption_tags(tgt.get("caption"))[:5]]
     cand.append({"tag": "#jaysociety", "posts": None, "views": None, "size": "brand"})
     trunc = set().union(*(seo.truncated_tags(m["d"].get("caption")) for m in members))
     tags, dropped_tags = seo.clean_hashtags(cand, idea_text, idea_vocab, known, trunc)
@@ -477,7 +540,9 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
                    f"{outs[0]:g}x" + (f" to {outs[-1]:g}x" if len(outs) > 1 else "") + f" in the last {EVIDENCE_DAYS} "
                    "days. These are the creators' own videos, not reposted clips.")
     return {
-        "concept": v["title"], "category_label": c.get("label", cat), "format": arch["key"],
+        "concept": v["title"], "category_label": c.get("label", cat), "format": arch["key"], "variant": v["title"],
+        "target": cnd.get("target"), "beats": v.get("beats") or [], "differs": v.get("differs"),
+        "feedback_applied": cnd.get("feedback_applied") or [], "score_before_feedback": cnd.get("score_before_feedback"),
         "record": v["record"], "instructions": v["steps"], "entertainment": arch["entertainment"],
         "why_audience": arch["why_audience"], "why_return": arch["why_return"], "why_fit": why_fit,
         "opportunity": opportunity, "inspiration": proof, "trend_evidence": trend, "influencer_patterns": infl_rows,
@@ -495,6 +560,10 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
 
 def _idea(run, rank, cnd, g, topics, infl, climbers, timing, date_key) -> RadarIdea:
     b = brief(cnd, g, topics, infl, date_key)
+    slot = intel.suggested_slot(timing, rank - 1)
+    b["post_time"] = intel.slot_evidence(timing, slot)
+    if b.get("target"):
+        b["inspiration_note"] = "The proof videos show the format works for small creators; the target is only the material."
     evidence = [{"text": f"@{p['handle']} ({_short(p['followers'])} followers, {p['type']}): {_short(p['views'])} views, "
                          f"{p['outlier_score']:g}x their median of {_short(p['creator_median'])}",
                  "label": "measured", "source": "vidIQ outlier search", "ref": p["url"], "kind": "comparable"}
@@ -507,7 +576,7 @@ def _idea(run, rank, cnd, g, topics, infl, climbers, timing, date_key) -> RadarI
         run_id=run.id, rank=rank, category=cnd["cat"], kind="original_format", title=b["concept"][:300],
         action=b["record"], hook=b["hook"], score=cnd["score"], confidence=cnd["conf"], components=cnd["components"],
         evidence=_jsonable(evidence), hashtags=b["hashtags"], keywords=[k["keyword"] for k in b["keywords"]] or None,
-        sound=_sound(cnd["cat"], cnd["arch"], climbers), post_time_et=intel.suggested_slot(timing, rank - 1),
+        sound=_sound(cnd["cat"], cnd["arch"], climbers), post_time_et=slot,
         evidence_level="researched", details=_jsonable(b))
 
 

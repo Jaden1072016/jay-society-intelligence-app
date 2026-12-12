@@ -304,6 +304,15 @@ async def run_daily(p: McpProvider) -> dict:
     try:
         allowance = plan["today_auto"]
         topics = st.get("topics", {})
+        # 0. influencer intelligence first when nothing was studied this week (5 credits): the owner asked for the
+        #    selected creators' own content, and one profile pull a week is the cheapest way to keep it current
+        last_inf = _iso_dt(st.get("influencer_at"))
+        inf_every = dt.timedelta(days=int(cfg.get("influencer_every_days", 7)))
+        if influencer_due and allowance >= 2 * CALL and (not last_inf or at - last_inf >= inf_every):
+            done.append({"task": "influencer_study", **(await influencer_study(p, influencer_due[0], at))})
+            allowance -= CALL
+            spent += CALL
+            st["influencer_at"] = at.isoformat()
         # 1. category research by the owner's research weights: never-researched categories first (highest weight
         #    first), then whichever category is furthest behind its share of research calls
         order = topic_order(cats_cfg, st)
@@ -375,6 +384,8 @@ async def influencer_study(p: McpProvider, handle: str, at: dt.datetime | None =
     at = at or now()
     o = await p.call("vidiq_tiktok_profile_videos", {"handle": handle})
     vids = NV.profile_video_rows(o.result.data if o.result.data is not None else _out_text(o)) if o.result.ok else []
+    from . import influencers
+    vids = influencers.own_rows(vids, handle)  # their own posts only
     with session_scope() as db:
         for v in vids:
             if not v.get("video_id"):

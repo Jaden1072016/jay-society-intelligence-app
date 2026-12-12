@@ -180,8 +180,13 @@ def _latest_run(db: Session) -> RadarRun | None:
     return db.scalars(select(RadarRun).order_by(desc(RadarRun.built_at)).limit(1)).first()
 
 
-def _idea(i: RadarIdea) -> dict:
-    return {"id": i.id, "rank": i.rank, "category": i.category, "kind": i.kind, "title": i.title, "action": i.action,
+def _idea(i: RadarIdea, db: Session | None = None) -> dict:
+    fb = []
+    if db is not None:
+        from ..models import IdeaFeedback
+        fb = [{"id": f.id, "kind": f.kind} for f in db.scalars(select(IdeaFeedback).where(
+            IdeaFeedback.idea_id == i.id, IdeaFeedback.active.is_(True)))]
+    return {"feedback": fb, "id": i.id, "rank": i.rank, "category": i.category, "kind": i.kind, "title": i.title, "action": i.action,
             "hook": i.hook, "score": i.score, "confidence": i.confidence, "components": i.components,
             "evidence": i.evidence, "hashtags": i.hashtags, "keywords": i.keywords, "sound": i.sound,
             "post_time_et": i.post_time_et, "status": i.status,
@@ -208,7 +213,7 @@ def today(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
     if run:
         out["run"] = {"id": run.id, "date_et": _iso(run.date_et), "built_at": _iso(run.built_at), "inputs": run.inputs}
         out["timing"] = run.timing
-        out["ideas"] = [_idea(i) for i in db.scalars(select(RadarIdea).where(RadarIdea.run_id == run.id).order_by(RadarIdea.rank))]
+        out["ideas"] = [_idea(i, db) for i in db.scalars(select(RadarIdea).where(RadarIdea.run_id == run.id).order_by(RadarIdea.rank))]
     return out
 
 
@@ -239,6 +244,53 @@ def idea_patch(idea_id: int, body: IdeaPatch, owner: Owner = Depends(require_own
         raise HTTPException(404, "Not found")
     i.status = body.status
     return _idea(i)
+
+
+class FeedbackBody(BaseModel):
+    kind: str = Field(pattern="^(would_record|not_my_style|wrong_audience|too_generic|already_done|save_for_later)$")
+    note: str | None = Field(default=None, max_length=1000)
+
+
+@app.post("/api/ideas/{idea_id}/feedback")
+def idea_feedback(idea_id: int, body: FeedbackBody, owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
+    from .. import feedback
+    i = db.get(RadarIdea, idea_id)
+    if not i:
+        raise HTTPException(404, "Not found")
+    fb = feedback.record(db, i, body.kind, body.note)
+    log("feedback", "recorded", idea_id=idea_id, kind=body.kind, category=i.category)
+    return {"id": fb.id, "kind": fb.kind, "idea": _idea(i, db)}
+
+
+@app.delete("/api/feedback/{fid}")
+def feedback_undo(fid: int, owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
+    from ..models import IdeaFeedback
+    fb = db.get(IdeaFeedback, fid)
+    if not fb:
+        raise HTTPException(404, "Not found")
+    fb.active = False
+    if fb.idea_id and (i := db.get(RadarIdea, fb.idea_id)) is not None and i.status in ("saved", "dismissed"):
+        i.status = "new"
+    return {"ok": True}
+
+
+@app.get("/api/feedback")
+def feedback_list(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
+    from .. import feedback
+    from ..models import IdeaFeedback
+    rows = db.scalars(select(IdeaFeedback).where(IdeaFeedback.active.is_(True)).order_by(desc(IdeaFeedback.id)).limit(200)).all()
+    return {"summary": feedback.summary(db), "labels": feedback.KINDS,
+            "saved": [{"id": r.id, "idea_id": r.idea_id, "title": r.title, "category": r.category, "snapshot": r.snapshot,
+                       "created_at": _iso(r.created_at)} for r in rows if r.kind == "save_for_later"],
+            "recent": [{"id": r.id, "idea_id": r.idea_id, "kind": r.kind, "title": r.title, "category": r.category,
+                        "note": r.note, "created_at": _iso(r.created_at)} for r in rows[:50]]}
+
+
+@app.get("/api/influencers")
+def influencer_profiles(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
+    from .. import influencers
+    return {"profiles": _jsonable(influencers.all_profiles(db)),
+            "note": "Only each creator's own posts (their profile). Clip pages about them are culture signals."}
 
 
 @app.get("/api/ideas/saved")

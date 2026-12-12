@@ -34,6 +34,7 @@ const LABEL_TEXT: Record<string, string> = {
   unknown: "Unknown",
   "culture signal": "Culture signal",
   "influencer context": "Influencer context",
+  test: "Test slot",
 };
 
 export function Label({ kind }: { kind: string }) {

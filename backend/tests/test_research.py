@@ -69,16 +69,18 @@ async def test_run_daily_researches_categories_before_verifying_handles():
     with session_scope() as db:
         seed.run(db)
         _balance(db)
-    p = Fake({"vidiq_instagram_tiktok_outlier_search": OUT, "vidiq_tiktok_profile": PROF})
+    p = Fake({"vidiq_instagram_tiktok_outlier_search": OUT, "vidiq_tiktok_profile": PROF,
+              "vidiq_tiktok_profile_videos": "## no videos"})
     res = await research.run_daily(p)
     tasks = [d["task"] for d in res["done"]]
-    assert tasks == ["topic"] * 4  # 20 credits today, all on category research
-    cats_done = [d["category"] for d in res["done"]]
+    # 20 credits today: one weekly influencer study (their own posts), the rest on category research
+    assert tasks == ["influencer_study"] + ["topic"] * 3
+    cats_done = [d["category"] for d in res["done"] if d["task"] == "topic"]
     with session_scope() as db:
         cats = seed.categories(db)
-    # owner's research weights: the three 15% categories first, then a 10% one; gaming (7% / 5%) waits
-    assert set(cats_done[:3]) == {"videochat", "rizz", "reactions"} and cats[cats_done[3]]["research_weight"] == 10
-    q = p.calls[0][1]
+    # owner's research weights: the three 15% categories first; gaming (7% / 5%) waits
+    assert set(cats_done) == {"videochat", "rizz", "reactions"}
+    q = next(a for t, a in p.calls if t == "vidiq_instagram_tiktok_outlier_search")
     assert q["followersMax"] == 100_000 and q["resultsPerPlatform"] == 20 and q["outlierScoreMin"] == 3.0
     assert q["query"] == cats[cats_done[0]]["research_query"] and "Global: false" in q["audienceQuery"]
     ages = cats[cats_done[0]]["audience"]["ages"]
@@ -86,22 +88,38 @@ async def test_run_daily_researches_categories_before_verifying_handles():
     assert sum(1 for _t, _a in p.calls) * 5 <= 20
 
 
+async def test_influencer_study_rejects_posts_from_other_accounts():
+    """A clip page's videos about a creator are never stored as that creator's own content."""
+    with session_scope() as db:
+        seed.run(db)
+    kai = open("tests/fixtures/vidiq_profile_videos_kaicenat.md").read()
+    p = Fake({"vidiq_tiktok_profile_videos": kai})
+    r = await research.influencer_study(p, "dukedennis")
+    assert r["videos"] == 0
+
+
 async def test_run_daily_studies_one_influencer_once_research_is_fresh():
     with session_scope() as db:
         seed.run(db)
         _balance(db)
         research._save_state(db, {"topics": {k: dt.datetime.now(UTC).isoformat() for k in seed.categories(db)}})
+        # only Kai is still active, so he is the one due
+        for c in db.scalars(select(Creator)):
+            c.active = c.handle == "kaicenat"
+            c.last_collected_at = None
     kai = open("tests/fixtures/vidiq_profile_videos_kaicenat.md").read()
     p = Fake({"vidiq_instagram_tiktok_outlier_search": OUT, "vidiq_tiktok_profile": PROF,
               "vidiq_tiktok_profile_videos": kai})
     res = await research.run_daily(p)
     tasks = [d["task"] for d in res["done"]]
-    assert tasks[0] == "influencer_study" and res["done"][0]["videos"] == 10
+    assert tasks[0] == "influencer_study" and res["done"][0]["videos"] == 10 and res["done"][0]["handle"] == "kaicenat"
     assert not any(a.get("creatorHandles") for _t, a in p.calls)  # the empty creatorHandles sweep is retired
     from jsi.models import CompetitorVideoSnapshot
     with session_scope() as db:
         rows = db.scalars(select(CompetitorVideoSnapshot).where(CompetitorVideoSnapshot.provider == "vidiq_profile")).all()
-        assert len(rows) == 10 and {r.creator_handle for r in rows} == {res["done"][0]["handle"]}
+        # 10 imported from the saved 2026-12-12 pull + 10 from today's study, all on @kaicenat's own profile
+        assert len(rows) == 20 and {r.creator_handle for r in rows} == {"kaicenat"}
+        assert all("/@kaicenat/" in r.url for r in rows)
         assert max(r.views for r in rows) == 138_200_000
     # weekly: a second run the same day does not study another creator
     res2 = await research.run_daily(p)

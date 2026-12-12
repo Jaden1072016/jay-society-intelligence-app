@@ -458,6 +458,23 @@ class RadarIdea(Base):
     details: Mapped[dict | None] = mapped_column(JSONB)  # concept, why_fit, opportunity, instructions, duration, caption...
 
 
+class IdeaFeedback(Base):
+    """The owner's verdict on a recommendation. Kept even if the idea row is cleaned up (snapshot), and used by
+    the radar (and the AI layer, when enabled) to learn what to recommend next."""
+    __tablename__ = "idea_feedback"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    idea_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("radar_ideas.id", ondelete="SET NULL"), index=True)
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    # would_record | not_my_style | wrong_audience | too_generic | already_done | save_for_later
+    kind: Mapped[str] = mapped_column(String(24), index=True)
+    category: Mapped[str | None] = mapped_column(String(40))
+    format_key: Mapped[str | None] = mapped_column(String(60))  # concept-library archetype (or "ai")
+    title: Mapped[str | None] = mapped_column(String(300))
+    note: Mapped[str | None] = mapped_column(Text)
+    snapshot: Mapped[dict | None] = mapped_column(JSONB)  # the idea as shown (title, record, hook, caption, target...)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)  # false = undone by the owner
+
+
 # ---------------------------------------------------------------- Phase 3: research
 class BreakoutPost(Base):
     """A post that beat its creator's median (vidIQ outlier search). Stats measured by vidIQ;

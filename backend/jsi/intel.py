@@ -185,6 +185,39 @@ def posting_times(db: Session, experiment_slots: list[str]) -> dict:
     }
 
 
+def slot_evidence(timing: dict | None, slot: str | None) -> dict | None:
+    """Why this posting time: the data behind it, its label and its limits (shown on every idea)."""
+    if not slot:
+        return None
+    timing = timing or {}
+    tz = (timing.get("activity_timezone") or {}).get("used") or "UTC"
+    lines, label = [], "test"
+    win = next((w for w in timing.get("windows") or [] if w.get("post_at_et") == slot), None)
+    if slot == timing.get("best_window_et") and win:
+        label = "estimated"
+        peaks = ", ".join(f"{w['peak_hour_et']} ({w['activity']:g})" for w in (timing.get("windows") or [])[:3])
+        lines.append(f"Your followers are most active around {win['peak_hour_et']} New York time: on average "
+                     f"{win['activity']:g} of your followers were active in that hour (TikTok follower-activity data, "
+                     f"last 21 days). Top hours: {peaks}.")
+        lines.append("The app suggests posting one hour before the peak so the video has time to be shown to people "
+                     "before most of them are online. That one-hour lead is a rule of thumb, not something measured "
+                     "on your account.")
+        lines.append(f"TikTok does not say which time zone these hours use; the app reads them as {tz}"
+                     + (" (your setting)." if (timing.get("activity_timezone") or {}).get("overridden") else
+                        ". If that is wrong, every suggested time is shifted (you can change it in Settings)."))
+        if win.get("own_index") is not None:
+            lines.append(f"Your own videos posted at {slot} got {win['own_index']:g}x your usual views (2+ posts).")
+        else:
+            lines.append(f"You have not posted at {slot} at least twice yet, so your own results do not confirm it.")
+    else:
+        lines.append(f"{slot} is one of your test slots ({', '.join(timing.get('experiment_slots_et') or [])}). Ideas "
+                     "rotate through them so the app can compare hours on your own account; there is no evidence yet "
+                     "that it beats the others.")
+        if timing.get("best_window_et"):
+            lines.append(f"The follower-activity estimate is {timing['best_window_et']} (see the first idea).")
+    return {"slot_et": slot, "label": label, "confidence": timing.get("confidence") or "none", "why": lines}
+
+
 def suggested_slot(timing: dict, rank: int) -> str | None:
     slots = timing.get("experiment_slots_et") or []
     best = timing.get("best_window_et")

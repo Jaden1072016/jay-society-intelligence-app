@@ -14,6 +14,7 @@ type Idea = {
   sound: { name: string; artist?: string; rank?: number; note?: string; label?: string } | null; post_time_et: string | null; status: string;
   evidence_level?: "researched" | "speculative" | null;
   details?: Details | null;
+  feedback?: { id: number; kind: string }[];
 };
 type Inspiration = {
   url: string | null; handle: string; followers: number | null; views: number | null; outlier_score: number | null;
@@ -30,7 +31,17 @@ type Details = {
   trend_evidence?: Signal[]; influencer_patterns?: Signal[];
   keywords?: { keyword: string; label: string; source: string }[];
   seo_removed?: { tag?: string; keyword?: string; why: string }[];
+  target?: Target | null; beats?: string[]; differs?: string | null; feedback_applied?: string[];
+  post_time?: { slot_et: string; label: string; confidence: string; why: string[] } | null;
 };
+type Target = {
+  url: string; handle: string; views: number; outlier_score: number; age_days: number; kind: string; subject: string;
+  opportunity: string; opportunity_label: string; angle: string; rules: string[]; type?: string;
+};
+const FEEDBACK: [string, string][] = [
+  ["would_record", "I would record this"], ["not_my_style", "Not my style"], ["wrong_audience", "Wrong audience"],
+  ["too_generic", "Too generic"], ["already_done", "Already done this"], ["save_for_later", "Save for later"],
+];
 type Comparable = {
   video_id: string; handle: string; url: string | null; views: number | null; outlier_score: number | null;
   followers: number | null; concept: string | null; hook_visual: string | null; duration_s: number | null;
@@ -116,6 +127,24 @@ function Brief({ i }: { i: Idea }) {
           <p>{b.record}</p>
           {b.entertainment && <p><b>Why it entertains:</b> {b.entertainment}</p>}
           {b.why_return && <p><b>Why viewers come back:</b> {b.why_return}</p>}
+          {b.differs && <p><b>How yours differs from the proof:</b> {b.differs}</p>}
+        </div>
+      )}
+      {b.target && (
+        <div className="brief-sec">
+          <h4>The video to react to <Label kind="measured" /></h4>
+          <p>
+            <a href={b.target.url} target="_blank" rel="noopener noreferrer">@{b.target.handle}: {b.target.subject}</a>
+          </p>
+          <p>{b.target.opportunity} <span className="muted small">({b.target.opportunity_label})</span></p>
+          <p><b>Your angle:</b> {b.target.angle} <Label kind="ai-suggested" /></p>
+          <ul className="ticks small">{b.target.rules.map((r, k) => <li key={k}>{r}</li>)}</ul>
+        </div>
+      )}
+      {!!b.beats?.length && (
+        <div className="brief-sec">
+          <h4>Specific scenes <Label kind="ai-suggested" /></h4>
+          <ul className="ticks">{b.beats.map((x, k) => <li key={k}>{x}</li>)}</ul>
         </div>
       )}
       <div className="brief-sec">
@@ -171,7 +200,21 @@ function Brief({ i }: { i: Idea }) {
             </dd>
           </>
         )}
-        {i.post_time_et && (<><dt>Post at</dt><dd>{fmtSlot(i.post_time_et)} ET</dd></>)}
+        {i.post_time_et && (
+          <>
+            <dt>Post at</dt>
+            <dd>
+              {fmtSlot(i.post_time_et)} ET {b.post_time && <Label kind={b.post_time.label} />}
+              {b.post_time && (
+                <details className="small">
+                  <summary>Why this time?</summary>
+                  <ul className="ticks">{b.post_time.why.map((w, k) => <li key={k}>{w}</li>)}</ul>
+                </details>
+              )}
+            </dd>
+          </>
+        )}
+        {!!b.feedback_applied?.length && (<><dt>Your feedback</dt><dd className="small">{b.feedback_applied.join("; ")}</dd></>)}
         <dt>Confidence</dt>
         <dd>
           <Confidence level={i.confidence} />{" "}
@@ -225,6 +268,16 @@ export default function TodayPage() {
   async function makeIt(i: Idea) {
     const p = await api<{ id: number }>("/api/studio/packages", { method: "POST", body: { idea_id: i.id } });
     location.href = `/studio?pkg=${p.id}`;
+  }
+
+  async function sendFeedback(i: Idea, kind: string) {
+    const existing = (i.feedback || []).find((f) => f.kind === kind);
+    if (existing) {
+      await api(`/api/feedback/${existing.id}`, { method: "DELETE" });
+    } else {
+      await api(`/api/ideas/${i.id}/feedback`, { method: "POST", body: { kind } });
+    }
+    load();
   }
 
   async function setStatus(i: Idea, status: string) {
@@ -364,6 +417,17 @@ export default function TodayPage() {
                     <button className="btn small ghost" onClick={() => setStatus(i, "new")}>Restore</button>
                   )}
                 </div>
+                {i.details && (
+                  <div className="feedback" role="group" aria-label="Your feedback on this idea">
+                    {FEEDBACK.map(([k, label]) => {
+                      const on = (i.feedback || []).some((f) => f.kind === k);
+                      return (
+                        <button key={k} className={`btn small ${on ? "on" : "ghost"}`} aria-pressed={on}
+                          onClick={() => sendFeedback(i, k)}>{label}</button>
+                      );
+                    })}
+                  </div>
+                )}
                 {isOpen && (
                   <div className="why">
                     <ul className="evidence">
