@@ -62,6 +62,20 @@ def run(db, days: int = 30, top: int = 15) -> dict:
         elif bp.posted_at and now - bp.posted_at > dt.timedelta(days=45):
             log("research_audit", "not used", reason="older than 45 days", **row(bp, a))
 
+    # full export (public research data only) so classification can be reviewed and reproduced offline
+    for bp in rows:
+        log("research_audit", "raw breakout", video_id=bp.video_id, handle=bp.handle, search=bp.query_key, source=bp.source,
+            url=bp.url, caption=bp.caption, views=bp.views, outlier=bp.outlier_score, median=bp.creator_median,
+            followers=bp.followers, duration_s=bp.duration_s, posted=bp.posted_at.isoformat() if bp.posted_at else None,
+            observed=bp.observed_at.isoformat(), analysis=bp.analysis)
+    from .models import CompetitorVideoSnapshot
+    comp = db.scalars(select(CompetitorVideoSnapshot).where(CompetitorVideoSnapshot.observed_at >= now - dt.timedelta(days=days))
+                      .order_by(CompetitorVideoSnapshot.creator_handle, desc(CompetitorVideoSnapshot.views))).all()
+    for c in comp:
+        log("research_audit", "raw influencer", handle=c.creator_handle, video_id=c.video_id, url=c.url, caption=c.caption,
+            views=c.views, likes=c.likes, comments=c.comments, shares=c.shares, duration_s=c.duration_s,
+            posted=c.posted_at.isoformat() if c.posted_at else None)
+
     rr = db.scalars(select(RadarRun).order_by(desc(RadarRun.id)).limit(1)).first()
     ideas = db.scalars(select(RadarIdea).where(RadarIdea.run_id == rr.id).order_by(RadarIdea.rank)).all() if rr else []
     for it in ideas:
