@@ -107,7 +107,7 @@ def check_keyword(kw: str, idea_vocab: set[str], idea_text: str, known: list[str
     if not content:
         return False, "no content words"
     hit = sum(1 for w in content if w in idea_vocab)
-    if hit / len(content) >= 0.67:
+    if hit == len(content):  # every word must describe this exact video (TikTok suggestions drift: "reaction time")
         return True, "matches the idea"
     return False, "not about this video"
 

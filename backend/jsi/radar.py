@@ -436,14 +436,19 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
     cand.append({"tag": "#jaysociety", "posts": None, "views": None, "size": "brand"})
     trunc = set().union(*(seo.truncated_tags(m["d"].get("caption")) for m in members))
     tags, dropped_tags = seo.clean_hashtags(cand, idea_text, idea_vocab, known, trunc)
-    kw_measured, dropped_kw = seo.clean_keywords(cnd.get("related", []), idea_text, idea_vocab, known)
+    # keywords are judged against the idea itself only, not the whole category's vocabulary
+    kw_vocab = seo.vocab(idea_text, v.get("tags", []))
+    kw_measured, dropped_kw = seo.clean_keywords(cnd.get("related", []), idea_text, kw_vocab, known)
     kw_ai, dropped_ai = seo.clean_keywords([k for k in v.get("keywords", []) if k.lower() not in
-                                            (x.lower() for x in kw_measured)], idea_text, idea_vocab, known)
+                                            (x.lower() for x in kw_measured)], idea_text, kw_vocab, known)
     dropped_kw += dropped_ai
     keywords = ([{"keyword": k, "label": "measured", "source": "TikTok related search"} for k in kw_measured]
                 + [{"keyword": k, "label": "AI-suggested", "source": "concept library"} for k in kw_ai])[:4]
     durs = [m["d"]["duration_s"] for m in members if m["d"].get("duration_s")]
-    dur = int(max(10, round(statistics.median(durs) / 5) * 5)) if durs else arch.get("duration_s")
+    # the format's length (library), kept inside what the proof videos actually ran
+    dur = arch.get("duration_s") or 30
+    if durs:
+        dur = int(min(max(dur, min(durs)), max(durs)))
     tiers = Counter("<5K" if (m["d"]["followers"] or 0) < 5_000 else "5-25K" if (m["d"]["followers"] or 0) < 25_000
                     else "25-100K" for m in members)
     outs = sorted(m["d"]["outlier_score"] for m in members if m["d"]["outlier_score"])
