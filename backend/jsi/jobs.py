@@ -461,6 +461,13 @@ async def daily(trigger: str = "cron") -> dict:
             return out
 
         await run.step("radar_audit", _audit)
+
+        async def _research_audit() -> dict:
+            from . import research_audit
+            with session_scope() as db:
+                return research_audit.run(db)
+
+        await run.step("research_audit", _research_audit)
         await run.step("studio_lab", _studio_and_lab)
 
         async def _health() -> dict:

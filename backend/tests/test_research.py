@@ -212,3 +212,21 @@ def test_idea_titles_are_rewritten_as_instructions_only_when_safe():
     assert _you("A creator shares a story where he tried to flirt.") == "You share a story where you tried to flirt."
     # no present-tense verb after the subject: keep the description as written
     assert _you("A streamer clip showcasing a funny exchange.") == "A streamer clip showcasing a funny exchange."
+
+
+def test_research_audit_logs_cached_research_without_provider_calls(db_session=None):
+    import datetime as dt
+    from jsi import research_audit, seed
+    from jsi.db import session_scope
+    from jsi.models import BreakoutPost
+    t = dt.datetime.now(dt.timezone.utc)
+    with session_scope() as db:
+        seed.run(db)
+        for i, (cap, conc) in enumerate([("gta rp chaos #gta", "A streamer reacts to chaotic GTA RP voice chat"),
+                                         ("cute monkeys and humans", "Monkeys and humans play together")]):
+            db.add(BreakoutPost(video_id=f"v{i}", query_key="gta", source="topic", handle=f"h{i}", url=f"https://x/{i}",
+                                caption=cap, views=100000, outlier_score=50.0, creator_median=2000, followers=3000,
+                                posted_at=t - dt.timedelta(days=3), analysis={"concept": conc}, first_seen_at=t, observed_at=t))
+    with session_scope() as db:
+        out = research_audit.run(db)
+    assert out["stored"] >= 2
