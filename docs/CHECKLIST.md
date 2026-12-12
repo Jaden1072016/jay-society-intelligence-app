@@ -69,7 +69,7 @@ Updated 2026-12-11. Legend: ✅ done and tested · 🟡 built, waiting on a depe
 - [x] Content preferences (max ideas 5, max gaming 1, min score 70, min originality 0.6) and known-creator list, editable in More
 - [x] No speculative filler: an idea needs original-creator proof
 - [x] Acceptance test re-scoring the 80 cached production videos (18 original, 58 culture, 2 uncertain)
-- [ ] Production: regenerate (0 credits), audit log with engine classification, old vs new ranking
+- [x] Production: regenerate (0 credits), audit log with engine classification, old vs new ranking (radar run 12, 4 ideas, all from original creators)
 - [ ] Research the 6 categories with no data yet (Monkey/Omegle, interviews, talking, relatable, dance, lifestyle) at 20 credits/night
 - [ ] Owner review of the actual recommendations before marking the Daily Content Radar complete
 
