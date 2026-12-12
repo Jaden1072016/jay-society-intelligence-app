@@ -37,6 +37,7 @@ class Settings:
     humanizer_monthly_calls: int = 300
     storage_dir: str = ""
     storage_persistent: bool = False
+    storage_capacity_mb: int = 5000
     upload_max_mb: int = 500
     upload_retention_days: int = 30
 
@@ -91,6 +92,7 @@ def get_settings() -> Settings:
         # A Railway volume mounted at STORAGE_DIR keeps uploads across restarts; without one, files are temporary.
         storage_dir=e.get("STORAGE_DIR") or e.get("RAILWAY_VOLUME_MOUNT_PATH") or "/tmp/jsi-media",
         storage_persistent=bool(e.get("RAILWAY_VOLUME_MOUNT_PATH") or e.get("STORAGE_PERSISTENT")),
+        storage_capacity_mb=_int("STORAGE_CAPACITY_MB", 5000),
         upload_max_mb=_int("UPLOAD_MAX_MB", 500),
         upload_retention_days=_int("UPLOAD_RETENTION_DAYS", 30),
     )

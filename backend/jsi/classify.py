@@ -246,3 +246,33 @@ def personality(t: str, category: str | None) -> float | None:
     if category == "dance" and t == "original_performance":
         return 0.9
     return base
+
+
+def merge_ai(c: dict, read: dict | None) -> dict:
+    """Combine the rules' decision with a stored AI read (deterministic given both).
+
+    * watchlist creators stay "influencer";
+    * rules unsure, AI sure (high/medium)  -> AI type;
+    * they disagree and the AI is highly confident it is NOT original -> AI type (protects the proof bar);
+    * they disagree and the AI is highly confident it IS original -> AI type only when no famous creator is involved;
+    * otherwise the rules stand. The outcome and who decided are recorded."""
+    if not read or c.get("type") == "influencer" or read.get("type") not in ENGINE:
+        return c
+    t_rules, t_ai, conf = c["type"], read["type"], read.get("confidence")
+    out = dict(c)
+    out["ai"] = {k: read.get(k) for k in ("type", "humor", "mechanism", "context", "viewer_fit", "confidence")}
+    decided = "rules"
+    if t_ai == t_rules:
+        decided = "rules + AI agree"
+    elif t_rules == "uncertain" and t_ai != "uncertain" and conf in ("high", "medium"):
+        decided = "AI"
+    elif conf == "high" and ENGINE[t_ai] != "original" and ENGINE[t_rules] == "original":
+        decided = "AI"
+    elif conf == "high" and ENGINE[t_ai] == "original" and ENGINE[t_rules] != "original" and not c.get("famous"):
+        decided = "AI"
+    if decided == "AI":
+        out.update({"type": t_ai, "engine": ENGINE[t_ai], "label": LABELS[t_ai]})
+        out["signals"] = list(c.get("signals") or []) + [f"AI read: {read.get('humor') or t_ai} ({conf} confidence)"]
+    out["decided_by"] = decided
+    out["rules_type"] = t_rules
+    return out

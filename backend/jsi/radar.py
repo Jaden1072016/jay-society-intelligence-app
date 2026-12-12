@@ -95,7 +95,12 @@ def viewer_alignment(cat_cfg: dict, prof: dict, members: list[dict]) -> tuple[fl
         if any(w in dem for w in KIDS):
             v -= 0.3
         vs.append(v)
+    ai_fits = [float(m["ai"]["viewer_fit"]) for m in members if (m.get("ai") or {}).get("viewer_fit") is not None]
     vid = statistics.mean(vs) if vs else 0.5
+    if ai_fits:  # both are inferences; the AI read (which knows the full profile) counts half
+        vid = 0.5 * vid + 0.5 * statistics.mean(ai_fits)
+        notes.append(f"AI reads the proof videos' fit with your ideal viewer at {statistics.mean(ai_fits):.2f} "
+                     f"(average of {len(ai_fits)}; inferred)")
     if vs:
         notes.append(f"vidIQ infers a US / young-adult audience for {sum(1 for v in vs if v >= 0.75)} of {len(vs)} "
                      "proof videos (an inference, not measured demographics)")
@@ -253,7 +258,8 @@ def gather(db, now: dt.datetime | None = None) -> dict:
     rows = db.scalars(select(BreakoutPost).where(BreakoutPost.observed_at >= now - dt.timedelta(days=EVIDENCE_DAYS),
                                                  BreakoutPost.outlier_score >= MIN_OUTLIER)).all()
     watch = {c.handle.lower(): (c.label or c.handle) for c in db.scalars(select(Creator).where(Creator.active.is_(True)))}
-    items = [(research.breakout_dict_raw(bp), research.breakout_dict(bp), bp.query_key, bp.posted_at) for bp in rows]
+    items = [(research.breakout_dict_raw(bp) | {"_ai": bp.ai}, research.breakout_dict(bp), bp.query_key, bp.posted_at)
+             for bp in rows]
     return gather_items(items, seed.categories(db), seed.profile(db), watch, now) | {"rows": len(rows)}
 
 
@@ -271,9 +277,9 @@ def gather_items(items, cats: dict, prof: dict, watch: dict[str, str], now: dt.d
             rejected["too old"] += 1
             continue
         a = fit.assess_post(raw, cats, prof, prefer=qk if qk in cats else None)
-        c = classify.classify(raw, known, set(watch))
+        c = classify.merge_ai(classify.classify(raw, known, set(watch)), raw.get("_ai"))
         item = {"d": d, "raw": raw, "fit": a, "cat": a["category"], "c": c, "posted": posted, "eligible": a["eligible"],
-                "search": qk}
+                "search": qk, "ai": raw.get("_ai")}
         if not a["eligible"]:
             key = a["blocked"] or ("no category match" if not a["category"] else "viewer mismatch")
             item["reason"] = f"{a['blocked']}: {a['blocked_term']}" if a["blocked"] else key
@@ -402,8 +408,13 @@ def specify(cands: list[dict], pool: list[dict], now: dt.datetime, date_key: str
     cands.sort(key=lambda x: -x["score"])
 
 
-def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[dict]]:
-    """Diversity + quality bar. Returns (picked, held back with the reason)."""
+def pick(cands: list[dict], prefs: dict, month: int, ai_mode: str = "compare", ai_slots: int = 2
+         ) -> tuple[list[dict], list[dict]]:
+    """Diversity + quality bar. Returns (picked, held back with the reason).
+
+    ai_mode "compare": AI concepts and library ideas are shown side by side; AI concepts take at most `ai_slots`
+    of the list (at least one when any passed validation) so the owner's feedback can compare the two sources.
+    ai_mode "full" (after the AI's ideas are validated by that feedback): no source limit, best ideas win."""
     max_ideas = int(prefs.get("max_ideas", 5))
     max_gaming = int(prefs.get("max_gaming_ideas", 1))
     min_orig = float(prefs.get("min_originality", 0.6))
@@ -435,23 +446,32 @@ def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[d
                 continue  # a second idea from the same category must clear a higher bar
             if c["cat"] in GAMING and gaming >= max_gaming:
                 continue
+            if ai_mode != "full" and c.get("source") == "ai" and sum(p.get("source") == "ai" for p in picked) >= ai_slots:
+                continue
             picked.append(c)
             if c.get("target"):
                 used_targets.add(c["target"]["url"])
             per_cat[c["cat"]] += 1
             gaming += c["cat"] in GAMING
-    # hybrid trial: while the AI layer is new, one validated AI concept may take a free slot past the per-category
-    # limit, so the owner's feedback can compare the two sources (never past max ideas, the gaming cap or a used clip)
-    if len(picked) < max_ideas:
+    # compare mode: make sure at least one validated AI concept is shown next to the library ideas (it may take a
+    # free slot past the per-category limit, never past max ideas, the gaming cap or a clip already used)
+    bumped = None
+    if ai_mode != "full" and not any(p.get("source") == "ai" for p in picked):
         for c in ok:
             if c.get("source") != "ai" or any(c is p for p in picked):
                 continue
             if (c.get("target") and c["target"]["url"] in used_targets) or (c["cat"] in GAMING and gaming >= max_gaming):
                 continue
+            if len(picked) >= max_ideas:  # the list is full: the lowest library idea makes room for the comparison
+                bumped = min(picked, key=lambda x: x["score"])
+                picked.remove(bumped)
             c["trial"] = True
             picked.append(c)
             break
     for c in ok:
+        if c is bumped:
+            held.append({**c, "why": "made room for one AI concept so the two sources can be compared (compare mode)"})
+            continue
         if not any(c is p for p in picked):
             same = c.get("target") and c["target"]["url"] in used_targets
             held.append({**c, "why": "same clip as a higher-ranked idea" if same else
@@ -460,7 +480,8 @@ def pick(cands: list[dict], prefs: dict, month: int) -> tuple[list[dict], list[d
     return picked, held
 
 
-def build(db, ai_result: dict | None = None, g: dict | None = None, now: dt.datetime | None = None) -> dict:
+def build(db, ai_result: dict | None = None, g: dict | None = None, now: dt.datetime | None = None,
+          ai_mode: str = "compare", ai_slots: int = 2) -> dict:
     now = now or dt.datetime.now(UTC)
     g = g or gather(db, now)
     cats, prof = g["cats"], g["prof"]
@@ -476,7 +497,7 @@ def build(db, ai_result: dict | None = None, g: dict | None = None, now: dt.date
         lib_titles = {c["variant"]["title"].strip().lower() for c in cands}
         cands = sorted(cands + [c for c in ai_result["candidates"]
                                 if c["variant"]["title"].strip().lower() not in lib_titles], key=lambda x: -x["score"])
-    picked, held = pick(cands, prof.get("content_preferences") or {}, now.astimezone(ET).month)
+    picked, held = pick(cands, prof.get("content_preferences") or {}, now.astimezone(ET).month, ai_mode, ai_slots)
     topics = culture_topics(g["pool"], g["known"])
     infl = influencer_patterns(db, cats, g["watch"], now)
 
@@ -499,7 +520,7 @@ def build(db, ai_result: dict | None = None, g: dict | None = None, now: dt.date
         "researched_categories": sorted({p["cat"] for p in eligible}),
         "categories_with_original_proof": sorted({c["cat"] for c in cands}),
         "ai": None if ai_result is None else {k: ai_result.get(k) for k in ("ok", "model", "usd", "error", "rejected", "note")}
-        | {"kept": len(ai_result.get("candidates") or []),
+        | {"kept": len(ai_result.get("candidates") or []), "mode": ai_mode,
            "picked": sum(1 for c in picked if c.get("source") == "ai")},
         "feedback": {"votes_used": sum(sum(v.values()) for v in eff["votes"].values()),
                      "formats": {f"{k[0]}/{k[1]}": v for k, v in eff["format"].items()}},
@@ -558,7 +579,9 @@ def brief(cnd: dict, g: dict, topics: list[dict], infl: list[dict], date_key: st
     proof = [{"url": m["d"]["url"], "handle": m["d"]["handle"], "followers": m["d"]["followers"], "views": m["d"]["views"],
               "outlier_score": m["d"]["outlier_score"], "creator_median": m["d"]["creator_median"],
               "duration_s": m["d"]["duration_s"], "posted_at": m["d"]["posted_at"], "concept": m["d"]["concept"],
-              "type": m["c"]["label"], "engine": "original"} for m in members[:5]]
+              "type": m["c"]["label"], "engine": "original", "decided_by": m["c"].get("decided_by"),
+              "ai": ({k: m["ai"].get(k) for k in ("humor", "mechanism", "context")} if m.get("ai") else None)}
+             for m in members[:5]]
     trend = []
     if topics:
         trend.append({"text": "What this audience is clipping and reposting in this category right now: " + "; ".join(
@@ -637,23 +660,29 @@ def _jsonable(o):
 
 
 async def build_async() -> dict:
-    """Library ideas always; AI concepts too when the owner has turned the AI layer on (validated, capped)."""
-    from . import ai
+    """Library ideas always. With the AI layer on: read new research first, add AI concepts (validated by the math),
+    pick in compare or full mode (owner feedback decides when the AI is validated), then give every idea an AI read."""
+    from . import ai, ai_tasks, influencers
     with session_scope() as db:
         on, why = ai.available(db)
     if not on:
         with session_scope() as db:
             res = build(db)
         return res | {"ai": why}
+    reads = await ai_tasks.classify_research(session_scope)
     now = dt.datetime.now(UTC)
     with session_scope() as db:
+        m = ai_tasks.mode(db)
         g = gather(db, now)
         related = _related(db, g["cats"], g["prof"], now)
         eff = feedback.effects(feedback.active_rows(db, now), now)
         prefs = g["prof"].get("content_preferences") or {}
         infl = [{"creator": p["label_name"], "facts": p["facts"], "takeaway": p.get("takeaway")}
-                for p in __import__("jsi.influencers", fromlist=["x"]).all_profiles(db)]
+                for p in influencers.all_profiles(db)]
     ai_result = await ai.concepts_for_today(g, related, now, eff, prefs, session_scope, infl)
     with session_scope() as db:
-        res = build(db, ai_result=ai_result, g=g, now=now)  # g is plain dicts, safe across sessions
-    return res | {"ai": {k: ai_result.get(k) for k in ("ok", "usd", "error")}}
+        res = build(db, ai_result=ai_result, g=g, now=now, ai_mode=m["effective"], ai_slots=m["compare_ai_slots"])
+    enr = await ai_tasks.enrich_run(session_scope, res["run_id"], m["effective"])
+    return res | {"ai": {k: ai_result.get(k) for k in ("ok", "usd", "error")} | {
+        "mode": m["effective"], "research_reads": reads.get("videos"), "enriched": enr.get("ideas"),
+        "enrich_error": enr.get("error")}}

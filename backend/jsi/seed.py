@@ -249,7 +249,25 @@ def run(db: Session) -> dict:
     db.flush()
     from . import influencers
     added["influencer_rows_imported"] = influencers.import_saved(db)
+    added["inspiration_test_queued"] = queue_inspiration_test(db)
     return added
+
+
+# The owner asked for one real inspiration analysis "when credits permit". It is queued once (10 vidIQ credits) and
+# runs automatically after every category has been researched and the day's allowance has 10 spare credits.
+INSPIRATION_TEST_URL = "https://www.tiktok.com/@balloonclips2025/video/7716184226705509662"
+
+
+def queue_inspiration_test(db: Session) -> int:
+    from .models import InspirationAnalysis
+    flag = db.get(Setting, "_inspiration_test_queued")
+    if flag is not None:
+        return 0
+    db.add(InspirationAnalysis(url=INSPIRATION_TEST_URL, video_id="7716184226705509662", handle="balloonclips2025",
+                               status="queued", queued_by="system"))
+    db.add(Setting(key="_inspiration_test_queued", value=True))
+    db.flush()
+    return 1
 
 
 def get_setting(db: Session, key: str):

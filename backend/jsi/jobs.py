@@ -470,6 +470,20 @@ async def daily(trigger: str = "cron") -> dict:
         await run.step("research_audit", _research_audit)
         await run.step("studio_lab", _studio_and_lab)
 
+        async def _ai_readings() -> dict:
+            from . import ai, ai_tasks
+            with session_scope() as db:
+                on, why = ai.available(db)
+            if not on:
+                return {"skipped": why}
+            out = await ai_tasks.run_daily(session_scope)
+            with session_scope() as db:
+                sp = ai.spend(db)
+            return {k: (v if isinstance(v, dict) else {}) for k, v in out.items()} | {
+                "usd_today": sp["today"]["usd"], "usd_month": sp["month"]["usd"]}
+
+        await run.step("ai_readings", _ai_readings)
+
         async def _health() -> dict:
             from . import health
             with session_scope() as db:
@@ -496,15 +510,8 @@ async def cleanup(trigger: str = "cron") -> dict:
             raw = db.execute(delete(RawPayload).where(RawPayload.expires_at < t)).rowcount
             st = db.execute(delete(OAuthState).where(OAuthState.expires_at < t - dt.timedelta(days=1))).rowcount
             calls = db.execute(delete(ProviderCall).where(ProviderCall.started_at < t - dt.timedelta(days=400))).rowcount
-        from .models import MediaAsset
-        from .studio import storage
-        expired = 0
-        with session_scope() as db:
-            for a in db.scalars(select(MediaAsset).where(MediaAsset.expires_at < t, MediaAsset.status != "expired")):
-                storage.delete(a.storage_key)
-                a.status = "expired"
-                expired += 1
-        return {"raw_payloads": raw, "oauth_states": st, "old_calls": calls, "media_expired": expired}
+        # media retention runs in jsi-app, the only service that has the media volume (studio/retention.py)
+        return {"raw_payloads": raw, "oauth_states": st, "old_calls": calls}
 
     await run.step("retention", go)
     return run.finish()

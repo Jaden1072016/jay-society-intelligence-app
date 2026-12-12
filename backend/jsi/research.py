@@ -329,6 +329,21 @@ async def run_daily(p: McpProvider) -> dict:
                 _save_state(db, st2)
             allowance -= CALL
             spent += CALL
+        # 1b. queued inspiration analyses (10 credits each) wait until every category has been researched once
+        with session_scope() as db:
+            queued = [a.id for a in db.scalars(select(InspirationAnalysis).where(InspirationAnalysis.status == "queued")
+                                               .order_by(InspirationAnalysis.id))]
+            st_now = _state(db)
+        unresearched = [c for c in cats if c not in st_now.get("topics", {})]
+        for aid in queued[:1]:
+            if unresearched or allowance < WATCH_COST:
+                break
+            with session_scope() as db:
+                db.get(InspirationAnalysis, aid).status = "pending"
+            r = await analyze_inspiration(p, aid)
+            done.append({"task": "inspiration", **r})
+            allowance -= WATCH_COST
+            spent += WATCH_COST
         # 2. breakout vs ordinary posts for the strongest small-creator breakout (weekly)
         if allowance >= CALL and _contrasts_this_week(st, at) < int(cfg.get("contrast_per_week", 1)):
             target = _contrast_target(at)
@@ -614,6 +629,12 @@ async def analyze_inspiration(p: McpProvider, analysis_id: int, poll_every: floa
         else:
             a.status = "failed"
             a.error = (f"provider {o.result.status}; job {status}" if job else f"provider {o.result.status}: {o.result.reason}")[:300]
+    if status == "completed" and text:
+        from . import ai, ai_tasks
+        with session_scope() as db:
+            on, _why = ai.available(db)
+        if on:
+            await ai_tasks.interpret_inspiration(session_scope, analysis_id)
     return {"id": analysis_id, "status": status}
 
 

@@ -29,7 +29,7 @@ PROVIDER = "anthropic_usd"  # budget units: $0.001
 # $ per million tokens (input, output) for prompts under 100K tokens; cache reads cost 0.1x input, writes 1.25x
 PRICES = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.00, 10.00), "claude-opus-5-5": (4.00, 20.00)}
 DEFAULTS = {"enabled": False, "model": "claude-haiku-5-5", "ideas_model": "claude-haiku-5-5",
-            "monthly_usd_cap": 2.0, "daily_usd_cap": 0.30, "max_ideas": 5}
+            "monthly_usd_cap": 2.0, "daily_usd_cap": 0.30, "max_ideas": 5, "mode": "auto", "compare_ai_slots": 2}
 
 TYPES = ["original_personality", "original_commentary", "original_gameplay", "original_performance",
          "original_interaction", "repost_influencer_clip", "music_edit", "faceless_compilation", "low_effort_repost",
@@ -61,58 +61,181 @@ def _ensure_budget(db, cfg: dict):
     b = db.get(budget.Budget, PROVIDER)
     monthly, daily = int(cfg["monthly_usd_cap"] * 1000), int(cfg["daily_usd_cap"] * 1000)
     if b is None:
-        b = budget.Budget(provider=PROVIDER, monthly_cap=monthly, daily_cap=daily, per_call_max=200, enabled=True)
+        b = budget.Budget(provider=PROVIDER, monthly_cap=monthly, daily_cap=daily, per_call_max=PER_CALL_MAX_MILLS,
+                          enabled=True)
         db.add(b)
     else:
-        b.monthly_cap, b.daily_cap = monthly, daily
+        b.monthly_cap, b.daily_cap, b.per_call_max = monthly, daily, PER_CALL_MAX_MILLS
     db.flush()
     return b
 
 
-async def call_json(db_factory, purpose: str, system: str, payload: dict, schema: dict, *, model: str,
-                    max_tokens: int = 8000, effort: str = "low", est_input_tokens: int = 6000) -> dict:
-    """One structured-output call under the dollar budget. Returns {"ok", "data"|"error", "usd", "usage"}."""
-    import anthropic  # imported here so the app runs without it when the AI layer is off
+# Per task: (max input tokens, max output tokens incl. thinking, effort, answer-cache days). Inputs over the limit
+# are refused before any spend; callers trim their payloads to fit.
+TASKS = {
+    "classify": (30000, 8000, "low", 30),
+    "ideas": (45000, 14000, "medium", 1),
+    "enrich": (30000, 8000, "low", 1),
+    "inspiration": (25000, 4000, "low", 90),
+    "caption": (8000, 1200, "low", 7),
+    "precheck": (20000, 3000, "low", 7),
+    "performance": (30000, 4000, "medium", 7),
+    "taste": (15000, 2000, "low", 7),
+    "lab": (15000, 2000, "low", 7),
+    "creators": (20000, 3000, "low", 7),
+}
+PER_CALL_MAX_MILLS = 60  # no single call may reserve more than $0.06
+IMAGE_TOKENS = 450       # conservative per small keyframe (360x640)
+_sem = None
 
+
+def _semaphore():
+    import asyncio
+    global _sem
+    if _sem is None:
+        _sem = asyncio.Semaphore(2)
+    return _sem
+
+
+def est_tokens(text: str) -> int:
+    return len(text) // 3 + 1  # conservative (real English/JSON is ~4 chars per token)
+
+
+def worst_case_mills(model: str, input_tokens: int, max_tokens: int) -> int:
+    """The most this call can cost: every input token billed as a cache write (1.25x) plus all output tokens."""
     pin, pout = PRICES.get(model, PRICES["claude-sonnet-5-5"])
-    est_mills = max(1, math.ceil((est_input_tokens * pin + max_tokens * pout) / 1e6 * 1000))
+    return max(1, math.ceil((input_tokens * pin * 1.25 + max_tokens * pout) / 1e6 * 1000))
+
+
+def _record(db_factory, **kw) -> None:
+    from .models import AICall
     with db_factory() as db:
-        _ensure_budget(db, config(db))
+        db.add(AICall(**kw))
+
+
+async def call_json(db_factory, purpose: str, system: str, payload: dict, schema: dict, *, model: str | None = None,
+                    images: list[tuple[str, str]] | None = None, use_cache: bool = True, **_legacy) -> dict:
+    """One structured-output call under the dollar budget. Returns {"ok", "data"|"error", "usd", "usage", "cached"}.
+
+    Guarantees: the creator brief and task instructions are sent as cached system blocks; identical requests within
+    the task's cache window are answered from the database for $0; the input must fit the task's token limit; the
+    worst-case cost is reserved under a row lock before the call (so concurrent calls can never jointly exceed the
+    daily or monthly cap) and the actual cost from the response's token counts is settled after it."""
+    import hashlib
+
+    from . import ai_context
+    from .models import AIResult
+    max_in, max_out, effort, ttl_days = TASKS.get(purpose, (20000, 4000, "low", 1))
+    with db_factory() as db:
+        cfg = config(db)
+        model = model or cfg["model"]
+        brief = ai_context.brief_text(db)
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+    n_in = est_tokens(brief) + est_tokens(system) + est_tokens(body) + IMAGE_TOKENS * len(images or [])
+    if n_in > max_in:
+        return {"ok": False, "error": f"input too large for '{purpose}' ({n_in} > {max_in} tokens)", "usd": 0.0}
+    key = hashlib.sha256("|".join([purpose, model, ai_context.digest(brief), ai_context.digest(system), body,
+                                   *[ai_context.digest(b64) for _t, b64 in (images or [])]]).encode()).hexdigest()
+    now = dt.datetime.now(UTC)
+    if use_cache:
+        with db_factory() as db:
+            hit = db.get(AIResult, key)
+            if hit is not None and hit.expires_at > now:
+                data = hit.data
+            else:
+                data = None
+        if data is not None:
+            _record(db_factory, purpose=purpose, model=model, ok=True, cached=True, usd=0.0)
+            return {"ok": True, "data": data, "usd": 0.0, "usage": {}, "cached": True}
+    est_mills = worst_case_mills(model, n_in, max_out)
+    with db_factory() as db:
+        _ensure_budget(db, cfg)
         try:
             rid = budget.reserve(db, PROVIDER, est_mills, note=purpose)
         except budget.BudgetRefused as e:
             log("ai", "budget refused", purpose=purpose, reason=str(e))
             return {"ok": False, "error": f"AI budget: {e}", "usd": 0.0}
-    used, usage = 0, {}
+    import anthropic  # imported here so the app runs without it when the AI layer is off
+    used, usage, usd, stop, err = 0, {}, 0.0, None, None
     try:
-        client = anthropic.AsyncAnthropic(api_key=get_settings().anthropic_api_key, max_retries=2, timeout=120)
-        resp = await client.messages.create(
-            model=model, max_tokens=max_tokens,
-            system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            messages=[{"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}],
-            output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
-        )
+        content: list = [{"type": "image", "source": {"type": "base64", "media_type": t, "data": b64}}
+                         for t, b64 in (images or [])]
+        content.append({"type": "text", "text": body})
+        async with _semaphore():
+            client = anthropic.AsyncAnthropic(api_key=get_settings().anthropic_api_key, max_retries=2, timeout=120)
+            resp = await client.messages.create(
+                model=model, max_tokens=max_out,
+                system=[{"type": "text", "text": brief, "cache_control": {"type": "ephemeral"}},
+                        {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+                messages=[{"role": "user", "content": content}],
+                output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+            )
         usage = {k: getattr(resp.usage, k, 0) or 0 for k in
                  ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}
         usd = cost_usd(model, usage)
         used = max(1, math.ceil(usd * 1000))
-        log("ai", "call", purpose=purpose, model=model, stop=resp.stop_reason, usd=round(usd, 5), **usage)
-        if resp.stop_reason == "refusal":
-            return {"ok": False, "error": "the model declined", "usd": usd, "usage": usage}
-        if resp.stop_reason == "max_tokens":
-            return {"ok": False, "error": "answer was cut off (max_tokens)", "usd": usd, "usage": usage}
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        return {"ok": True, "data": json.loads(text), "usd": usd, "usage": usage}
+        stop = resp.stop_reason
+        log("ai", "call", purpose=purpose, model=model, stop=stop, usd=round(usd, 5), **usage)
+        if stop == "refusal":
+            err = "the model declined"
+        elif stop == "max_tokens":
+            err = "answer was cut off (max_tokens)"
+        else:
+            text = next((b.text for b in resp.content if b.type == "text"), "")
+            data = json.loads(text)
+            if use_cache:
+                with db_factory() as db:
+                    row = db.get(AIResult, key) or AIResult(key=key, purpose=purpose, model=model, data=data,
+                                                            expires_at=now)
+                    row.data, row.usd, row.expires_at = data, usd, now + dt.timedelta(days=ttl_days)
+                    db.merge(row)
+            return {"ok": True, "data": data, "usd": usd, "usage": usage, "cached": False}
+        return {"ok": False, "error": err, "usd": usd, "usage": usage}
     except anthropic.APIStatusError as e:
+        err = f"AI service returned {e.status_code}"
         log("ai", "api error", purpose=purpose, status=e.status_code)
-        return {"ok": False, "error": f"AI service returned {e.status_code}", "usd": 0.0}
+        return {"ok": False, "error": err, "usd": 0.0}
     except anthropic.APIConnectionError:
-        return {"ok": False, "error": "AI service unreachable", "usd": 0.0}
+        err = "AI service unreachable"
+        return {"ok": False, "error": err, "usd": 0.0}
     except json.JSONDecodeError:
-        return {"ok": False, "error": "AI answer was not valid JSON", "usd": cost_usd(model, usage), "usage": usage}
+        err = "AI answer was not valid JSON"
+        return {"ok": False, "error": err, "usd": usd, "usage": usage}
     finally:
         with db_factory() as db:
             budget.settle(db, PROVIDER, rid, est_mills, used, None)
+        _record(db_factory, purpose=purpose, model=model, ok=err is None, cached=False,
+                input_tokens=usage.get("input_tokens", 0), output_tokens=usage.get("output_tokens", 0),
+                cache_read_tokens=usage.get("cache_read_input_tokens", 0),
+                cache_write_tokens=usage.get("cache_creation_input_tokens", 0), usd=usd,
+                reserved_usd=est_mills / 1000, stop_reason=stop, error=err)
+
+
+def spend(db) -> dict:
+    """Actual AI usage from the call ledger (dollars from real token counts) and the budget state."""
+    from sqlalchemy import case, func, select
+
+    from .models import AICall
+    now = dt.datetime.now(UTC)
+    month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    cfg = config(db)
+
+    def agg(since):
+        r = db.execute(select(func.count(), func.coalesce(func.sum(AICall.usd), 0.0),
+                              func.coalesce(func.sum(AICall.input_tokens), 0), func.coalesce(func.sum(AICall.output_tokens), 0),
+                              func.coalesce(func.sum(AICall.cache_read_tokens), 0),
+                              func.coalesce(func.sum(case((AICall.cached.is_(True), 1), else_=0)), 0))
+                       .where(AICall.at >= since)).one()
+        return {"calls": int(r[0]), "usd": round(float(r[1]), 4), "input_tokens": int(r[2]), "output_tokens": int(r[3]),
+                "cache_read_tokens": int(r[4]), "answers_from_cache": int(r[5])}
+    by_purpose = {p: {"calls": int(c), "usd": round(float(u), 4)} for p, c, u in db.execute(
+        select(AICall.purpose, func.count(), func.coalesce(func.sum(AICall.usd), 0.0)).where(AICall.at >= month)
+        .group_by(AICall.purpose)).all()}
+    m, d = agg(month), agg(day)
+    return {"month": m, "today": d, "by_purpose": by_purpose, "monthly_cap_usd": cfg["monthly_usd_cap"],
+            "daily_cap_usd": cfg["daily_usd_cap"], "month_pct": round(m["usd"] / cfg["monthly_usd_cap"], 3)
+            if cfg["monthly_usd_cap"] else None}
 
 
 # ------------------------------------------------------------------------------- 1. classification
@@ -131,18 +254,21 @@ For each video decide what it IS, from the caption, the description and the acco
 - faceless_compilation: compilation with no creator on camera
 - low_effort_repost: TV/show clips, stolen content, gameplay-under-clip filler
 - uncertain: not enough information
-Also: the humor style (one short phrase, e.g. "self-roast", "awkward cringe", "absurd escalation"), the cultural
-context a viewer needs (who/what it references, or "none"), whether it fits the ideal viewer (0-1) with a reason,
-and your confidence. Say "uncertain" rather than guess."""
+Also: the humor style (one short phrase, e.g. "self-roast", "awkward cringe", "absurd escalation"), the comedic
+mechanism in one sentence (why it is funny or gripping), the cultural context a viewer needs (who/what it
+references, or "none"), whether it fits the ideal viewer in the creator brief (0-1) with a reason, up to 5 search
+terms that genuinely describe this exact video (SEO), and your confidence. Say "uncertain" rather than guess."""
 
 CLASSIFY_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["videos"],
     "properties": {"videos": {"type": "array", "items": {
         "type": "object", "additionalProperties": False,
-        "required": ["id", "type", "humor", "context", "viewer_fit", "viewer_reason", "confidence"],
+        "required": ["id", "type", "humor", "mechanism", "context", "viewer_fit", "viewer_reason", "seo_terms",
+                     "confidence"],
         "properties": {
             "id": {"type": "integer"}, "type": {"type": "string", "enum": TYPES},
-            "humor": {"type": "string"}, "context": {"type": "string"},
+            "humor": {"type": "string"}, "mechanism": {"type": "string"}, "context": {"type": "string"},
+            "seo_terms": {"type": "array", "items": {"type": "string"}},
             "viewer_fit": {"type": "number"}, "viewer_reason": {"type": "string"},
             "confidence": {"type": "string", "enum": ["high", "medium", "low"]}}}}},
 }
@@ -314,8 +440,7 @@ async def concepts_for_today(g: dict, related: dict, now: dt.datetime, eff: dict
     payload, ids = ideas_payload(g, now, fb, infl, int(cfg.get("max_ideas", 5)))
     if not payload["proof"]:
         return {"ok": True, "candidates": [], "rejected": [], "note": "no proof videos to build on", "usd": 0.0}
-    r = await call_json(db_factory, "daily concepts", IDEAS_SYSTEM, payload, IDEAS_SCHEMA, model=cfg["ideas_model"],
-                        max_tokens=12000, effort="medium", est_input_tokens=len(json.dumps(payload)) // 3 + 1500)
+    r = await call_json(db_factory, "ideas", IDEAS_SYSTEM, payload, IDEAS_SCHEMA, model=cfg["ideas_model"])
     if not r["ok"]:
         return {"ok": False, "candidates": [], "rejected": [], "error": r["error"], "usd": r.get("usd", 0.0)}
     ok, bad = validate(r["data"].get("concepts") or [], g, ids, related, now, eff, prefs)

@@ -129,7 +129,7 @@ class InspireIn(BaseModel):
 
 def _insp(a: InspirationAnalysis, full: bool = False) -> dict:
     d = {"id": a.id, "url": a.url, "status": a.status, "category": a.category, "summary": a.summary, "error": a.error,
-         "created_at": _iso(a.created_at)}
+         "created_at": _iso(a.created_at), "ai": a.ai, "queued_by": a.queued_by}
     if full:
         d["text"] = a.text
     return d
@@ -204,6 +204,7 @@ def _processing_enabled(db: Session) -> bool:
 def _asset(a: MediaAsset, db: Session, full: bool = False) -> dict:
     d = {"id": a.id, "kind": a.kind, "filename": a.filename, "size_bytes": a.size_bytes, "status": a.status,
          "probe": a.probe, "created_at": _iso(a.created_at), "expires_at": _iso(a.expires_at), "parent_id": a.parent_id,
+         "retention": a.retention,
          "file_url": f"/api/studio/assets/{a.id}/file"}
     if full:
         an = a.analysis or {}
@@ -222,6 +223,7 @@ def studio_status(owner: Owner = Depends(require_owner), db: Session = Depends(g
     cfg = ai_layer.config(db)
     return {"ffmpeg": media.available(), "processing_enabled": _processing_enabled(db),
             "storage_persistent": s.storage_persistent, "storage_used_bytes": storage.usage_bytes(),
+            "storage": storage.capacity(),
             "upload_max_mb": s.upload_max_mb, "retention_days": s.upload_retention_days,
             "humanizer_ai": ai_on, "humanizer_ai_reason": ai_why, "humanizer_model": cfg["model"] if ai_on else None,
             "ai_monthly_usd_cap": cfg["monthly_usd_cap"],
@@ -239,6 +241,8 @@ async def upload(request: Request, filename: str, category: str | None = None, o
     max_bytes = s.upload_max_mb * 1024 * 1024
     if clen > max_bytes:
         raise HTTPException(413, f"Max {s.upload_max_mb} MB")
+    if not storage.can_store(clen or 1):
+        raise HTTPException(507, storage.capacity()["message"] or "Storage is full")
     try:
         key, sha, size = await storage.put_stream(request.stream(), ALLOWED_TYPES[ctype], max_bytes)
     except storage.TooLarge:
@@ -256,8 +260,7 @@ async def upload(request: Request, filename: str, category: str | None = None, o
     safe_name = "".join(c for c in filename if c.isalnum() or c in " ._-")[:120] or "video"
     with session_scope() as db:
         a = MediaAsset(kind="upload", filename=safe_name, content_type=ctype, size_bytes=size, sha256=sha, storage_key=key,
-                       probe=info, status="stored",
-                       expires_at=dt.datetime.now(UTC) + dt.timedelta(days=s.upload_retention_days))
+                       probe=info, status="stored", retention="keep", expires_at=None)  # originals are kept
         db.add(a)
         db.flush()
         draft = P.draft_from_research(db, category)
@@ -283,13 +286,30 @@ def asset_get(aid: int, owner: Owner = Depends(require_owner), db: Session = Dep
 @router.get("/api/studio/assets/{aid}/file")
 def asset_file(aid: int, owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
     a = db.get(MediaAsset, aid)
-    if not a or a.status == "expired":
+    if not a or a.status in ("expired", "deleted", "missing"):
         raise HTTPException(404, "Not found")
     path = storage.path_for(a.storage_key)
     if not path.exists():
         raise HTTPException(410, "File is no longer stored (temporary storage was reset)")
     return FileResponse(path, media_type=a.content_type, filename=a.filename,
                         headers={"Cache-Control": "private, no-store"})
+
+
+@router.delete("/api/studio/assets/{aid}")
+def asset_delete(aid: int, confirm: bool = False, owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
+    """Owner-only, explicit. Originals and the video of an approved/queued/posted package need confirm=true."""
+    from ..studio import retention
+    a = db.get(MediaAsset, aid)
+    if not a or a.status in ("deleted", "expired"):
+        raise HTTPException(404, "Not found")
+    used = db.scalar(select(ContentPackage).where((ContentPackage.render_asset_id == aid) | (ContentPackage.source_asset_id == aid),
+                                                  ContentPackage.state.in_(retention.KEEP_STATES)))
+    if (a.kind == "upload" or used is not None) and not confirm:
+        raise HTTPException(409, "This is an original or the approved video of a package. Send confirm=true to delete it.")
+    storage.delete(a.storage_key)
+    a.status = "deleted"
+    db.add(AuditEvent(actor="owner", action="asset_delete", target=str(aid), details={"kind": a.kind, "bytes": a.size_bytes}))
+    return {"deleted": aid, "storage": storage.capacity()}
 
 
 def _comparable_profile(db: Session, category: str | None):
@@ -495,22 +515,27 @@ async def package_render(pid: int, body: RenderIn, background: BackgroundTasks, 
         p.edit_spec = spec
         if p.state in ("uploaded", "researched", "rendered"):
             P.move(p, "edited")
-        src_key, src_id, fname = a.storage_key, a.id, a.filename
+        src_key, src_id, fname, src_size = a.storage_key, a.id, a.filename, a.size_bytes
+    if not storage.can_store(src_size or 1):
+        raise HTTPException(507, storage.capacity()["message"] or "Storage is full")
     if _media_lock.locked():
         raise HTTPException(409, "Another video is processing")
 
     async def go():
         async with _media_lock:
             key = storage.new_key(".mp4")
+            scratch = storage.tmp_dir() / key
             try:
                 out = storage.path_for(key)
-                pinfo = await asyncio.to_thread(media.render, storage.path_for(src_key), out, spec, info)
+                # render into scratch space, then move: a half-written render is never visible as a stored file
+                pinfo = await asyncio.to_thread(media.render, storage.path_for(src_key), scratch, spec, info)
+                import os as _os
+                _os.replace(scratch, out)
                 sha = await asyncio.to_thread(storage.sha256_file, out)
                 with session_scope() as db:
                     r = MediaAsset(kind="render", parent_id=src_id, filename=f"jsi-{pid}-{fname.rsplit('.', 1)[0]}.mp4"[:200],
                                    content_type="video/mp4", size_bytes=out.stat().st_size, sha256=sha, storage_key=key,
-                                   probe=pinfo, status="stored",
-                                   expires_at=dt.datetime.now(UTC) + dt.timedelta(days=get_settings().upload_retention_days))
+                                   probe=pinfo, status="stored", retention="auto", expires_at=None)
                     db.add(r)
                     db.flush()
                     p = db.get(ContentPackage, pid)
@@ -518,8 +543,12 @@ async def package_render(pid: int, body: RenderIn, background: BackgroundTasks, 
                     if p.state == "edited":
                         P.move(p, "rendered", "system")
                     P.on_edit(db, p, "system")
+                from ..studio import retention
+                with session_scope() as db:
+                    retention.maintain(db)
             except Exception as e:  # noqa: BLE001
                 storage.delete(key)
+                scratch.unlink(missing_ok=True)
                 log("studio", "render failed", error=type(e).__name__, detail=str(e)[:200])
                 with session_scope() as db:
                     p = db.get(ContentPackage, pid)
@@ -586,6 +615,45 @@ def package_mark_posted(pid: int, owner: Owner = Depends(require_owner), db: Ses
 @router.post("/api/studio/packages/{pid}/archive")
 def package_archive(pid: int, owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
     return _transition(pid, lambda p: P.move(p, "archived", "owner"), db)
+
+
+@router.post("/api/studio/packages/{pid}/precheck")
+async def package_precheck(pid: int, owner: Owner = Depends(require_owner)):
+    """Measured checks always; plus an AI review of 4 keyframes, caption and hashtags when the AI layer is on."""
+    from .. import ai_tasks
+    with session_scope() as db:
+        _get_pkg(db, pid)
+    return await ai_tasks.precheck(session_scope, pid)
+
+
+# ============================================================================== AI layer
+@router.get("/api/ai")
+def ai_status(owner: Owner = Depends(require_owner), db: Session = Depends(get_db)):
+    from .. import ai, ai_tasks
+    from ..models import AIInsight
+    on, why = ai.available(db)
+    latest = {}
+    for kind in ("performance", "lab", "taste", "creators"):
+        r = db.scalar(select(AIInsight).where(AIInsight.kind == kind).order_by(desc(AIInsight.created_at)).limit(1))
+        latest[kind] = {"at": _iso(r.created_at), "data": r.data} if r else None
+    cfg = ai.config(db)
+    return {"on": on, "reason": why, "model": cfg["model"], "config": cfg, "mode": ai_tasks.mode(db),
+            "spend": ai.spend(db), "estimate": ai.estimate(cfg["model"]), "insights": latest,
+            "limits": {p: {"max_input_tokens": t[0], "max_output_tokens": t[1], "effort": t[2], "answer_cache_days": t[3]}
+                       for p, t in ai.TASKS.items()}}
+
+
+@router.post("/api/ai/review")
+async def ai_review_now(owner: Owner = Depends(require_owner)):
+    """Refresh the performance review, lab reading and taste memo now (each is skipped if nothing changed)."""
+    from .. import ai, ai_tasks
+    with session_scope() as db:
+        on, why = ai.available(db)
+    if not on:
+        raise HTTPException(409, f"AI layer is off: {why}")
+    return {"taste": await ai_tasks.taste_memo(session_scope),
+            "performance": await ai_tasks.performance_review(session_scope, force=True),
+            "lab": await ai_tasks.interpret_lab(session_scope)}
 
 
 # ============================================================================== lab & performance

@@ -278,3 +278,53 @@ def test_upload_review_approve_flow(client, sample):
     assert j["state"] == "awaiting_approval" and j["approved"] is False
     bad = client.patch(f"/api/studio/packages/{pid}", json={"hashtags": ["#ok", "bad tag!"]}, headers=h)
     assert bad.status_code == 422
+
+
+def test_retention_keeps_originals_and_approved_exports_and_cleans_the_rest(tmp_path):
+    import os
+    from jsi.studio import retention, storage
+    old = dt.datetime.now(UTC) - dt.timedelta(days=10)
+    keys = {}
+    for name in ("orig", "approved_render", "superseded_render", "current_draft_render"):
+        k = storage.new_key(".mp4")
+        storage.path_for(k).write_bytes(b"x" * 100)
+        keys[name] = k
+    part = storage.root() / "abandoned.mp4.part"
+    part.write_bytes(b"y")
+    os.utime(part, (0, 0))
+    scratch = storage.tmp_dir() / "half.mp4"
+    scratch.write_bytes(b"z")
+    os.utime(scratch, (0, 0))
+    with session_scope() as db:
+        assets = {}
+        for name, k in keys.items():
+            a = MediaAsset(kind="upload" if name == "orig" else "render", filename=name, content_type="video/mp4",
+                           size_bytes=100, sha256="0" * 64, storage_key=k, status="stored", created_at=old,
+                           retention="keep" if name == "orig" else "auto")
+            db.add(a)
+            db.flush()
+            assets[name] = a
+        db.add(ContentPackage(title="a", state="approved", render_asset_id=assets["approved_render"].id,
+                              source_asset_id=assets["orig"].id, history=[]))
+        db.add(ContentPackage(title="b", state="edited", render_asset_id=assets["current_draft_render"].id, history=[]))
+        db.flush()
+        r = retention.maintain(db)
+        assert r["superseded_renders"] == 1 and r["temp_files"] == 2
+        assert storage.path_for(keys["orig"]).exists() and assets["orig"].retention == "keep"
+        assert storage.path_for(keys["approved_render"]).exists() and assets["approved_render"].retention == "keep"
+        assert storage.path_for(keys["current_draft_render"]).exists()
+        assert not storage.path_for(keys["superseded_render"]).exists() and assets["superseded_render"].status == "deleted"
+    cap = storage.capacity()
+    assert cap["level"] in ("ok", "warn", "full") and cap["capacity_bytes"] > 0
+
+
+def test_storage_warns_and_blocks_near_capacity(monkeypatch):
+    from jsi.studio import storage
+    monkeypatch.setattr(storage, "usage_bytes", lambda: int(4.2 * 1024 ** 3))
+    import dataclasses
+    s = dataclasses.replace(storage.get_settings(), storage_capacity_mb=5000)
+    monkeypatch.setattr(storage, "get_settings", lambda: s)
+    monkeypatch.setattr(storage.shutil, "disk_usage", lambda p: type("D", (), {"free": 100 * 1024 ** 3})())
+    c = storage.capacity()
+    assert c["level"] == "warn" and "never deleted" in c["message"]
+    assert storage.can_store(10 * 1024 ** 2) and not storage.can_store(600 * 1024 ** 2)

@@ -131,7 +131,8 @@ def ai_engine(value):
     """Owner switch + dollar caps for the AI layer. Caps are hard-limited to keep it inside the app budget."""
     if not isinstance(value, dict):
         raise Invalid("ai_engine must be an object")
-    unknown = set(value) - {"enabled", "model", "ideas_model", "monthly_usd_cap", "daily_usd_cap", "max_ideas"}
+    unknown = set(value) - {"enabled", "model", "ideas_model", "monthly_usd_cap", "daily_usd_cap", "max_ideas", "mode",
+                            "compare_ai_slots"}
     if unknown:
         raise Invalid(f"unknown ai_engine field(s): {', '.join(sorted(unknown))}")
     out = {}
@@ -145,9 +146,16 @@ def ai_engine(value):
                 raise Invalid(f"{k} must be one of {', '.join(sorted(AI_MODELS))}")
             out[k] = value[k]
     if "monthly_usd_cap" in value:
-        out["monthly_usd_cap"] = _num(value["monthly_usd_cap"], 0, 5, "monthly_usd_cap")
+        # the owner approved at most $2 a month for the AI layer; raising it needs a code change and their approval
+        out["monthly_usd_cap"] = _num(value["monthly_usd_cap"], 0, 2, "monthly_usd_cap")
     if "daily_usd_cap" in value:
-        out["daily_usd_cap"] = _num(value["daily_usd_cap"], 0, 1, "daily_usd_cap")
+        out["daily_usd_cap"] = _num(value["daily_usd_cap"], 0, 0.5, "daily_usd_cap")
+    if "mode" in value:
+        if value["mode"] not in ("auto", "compare", "full"):
+            raise Invalid("mode must be auto, compare or full")
+        out["mode"] = value["mode"]
+    if "compare_ai_slots" in value:
+        out["compare_ai_slots"] = int(_num(value["compare_ai_slots"], 1, 5, "compare_ai_slots"))
     if "max_ideas" in value:
         out["max_ideas"] = int(_num(value["max_ideas"], 0, 5, "max_ideas"))
     return out

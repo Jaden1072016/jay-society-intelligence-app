@@ -499,6 +499,7 @@ class BreakoutPost(Base):
     first_seen_at: Mapped[dt.datetime] = mapped_column(TS)
     observed_at: Mapped[dt.datetime] = mapped_column(TS)
     source_call_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("provider_calls.id", ondelete="SET NULL"))
+    ai: Mapped[dict | None] = mapped_column(JSONB)  # AI read: type, humor, cultural context, viewer fit, SEO terms
     __table_args__ = (UniqueConstraint("video_id", "query_key"),)
 
 
@@ -516,6 +517,8 @@ class InspirationAnalysis(Base):
     error: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
     source_call_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("provider_calls.id", ondelete="SET NULL"))
+    ai: Mapped[dict | None] = mapped_column(JSONB)  # AI interpretation (what works, mechanism, how to adapt)
+    queued_by: Mapped[str | None] = mapped_column(String(16))  # owner|system: queued runs wait for spare credits
 
 
 # ---------------------------------------------------------------- Phase 4-6: studio
@@ -534,7 +537,10 @@ class MediaAsset(Base):
     analysis: Mapped[dict | None] = mapped_column(JSONB)  # loudness/scene/silence timelines
     status: Mapped[str] = mapped_column(String(16), default="stored")  # stored|analyzed|failed|expired
     created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
-    expires_at: Mapped[dt.datetime] = mapped_column(TS)  # uploads kept 30 days
+    # originals (uploads): never deleted automatically (expires_at NULL, retention "keep"). Renders: kept while a
+    # package uses them; superseded renders and temporary files are cleaned up.
+    expires_at: Mapped[dt.datetime | None] = mapped_column(TS)
+    retention: Mapped[str] = mapped_column(String(16), default="auto")  # keep|auto
 
 
 class ClipCandidate(Base):
@@ -595,3 +601,46 @@ class Experiment(Base):
     source: Mapped[str] = mapped_column(String(16), default="system")  # system|owner
     created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
     updated_at: Mapped[dt.datetime | None] = mapped_column(TS)
+
+
+# ---------------------------------------------------------------- AI layer
+class AICall(Base):
+    """One model call (or cache hit): tokens and dollars actually used. Never the prompt or the answer."""
+    __tablename__ = "ai_calls"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now(), index=True)
+    purpose: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(60))
+    ok: Mapped[bool] = mapped_column(Boolean)
+    cached: Mapped[bool] = mapped_column(Boolean, default=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cache_write_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    usd: Mapped[float] = mapped_column(Float, default=0.0)
+    reserved_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    stop_reason: Mapped[str | None] = mapped_column(String(24))
+    error: Mapped[str | None] = mapped_column(String(200))
+
+
+class AIResult(Base):
+    """Answer cache: identical input (purpose + model + payload) within the TTL is never paid for twice."""
+    __tablename__ = "ai_results"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    purpose: Mapped[str] = mapped_column(String(40))
+    model: Mapped[str] = mapped_column(String(60))
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    expires_at: Mapped[dt.datetime] = mapped_column(TS)
+    data: Mapped[dict] = mapped_column(JSONB)
+    usd: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class AIInsight(Base):
+    """Validated AI interpretations shown in the app: performance review, lab reading, taste memo, creators."""
+    __tablename__ = "ai_insights"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[dt.datetime] = mapped_column(TS, server_default=func.now())
+    data: Mapped[dict] = mapped_column(JSONB)
+    inputs_hash: Mapped[str | None] = mapped_column(String(64))
+    usd: Mapped[float] = mapped_column(Float, default=0.0)

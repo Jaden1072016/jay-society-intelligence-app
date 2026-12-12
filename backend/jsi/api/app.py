@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import json
 import re
@@ -29,7 +30,30 @@ from ..redact import sanitize
 from ..security import Owner, login, logout, new_csrf, require_owner
 
 setup_logging()
-app = FastAPI(title="Jay Society Intelligence", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def _media_maintenance() -> None:
+    """Startup: tidy the media volume (scratch files, superseded renders). Never deletes originals."""
+    try:
+        from ..db import session_scope as _ss
+        from ..studio import retention
+        with _ss() as db:
+            r = retention.maintain(db)
+        from ..logging_setup import log as _log
+        _log("studio", "media maintenance", **r)
+    except Exception as e:  # noqa: BLE001
+        from ..logging_setup import log as _log
+        _log("studio", "media maintenance failed", error=type(e).__name__)
+
+
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    asyncio.get_running_loop().run_in_executor(None, _media_maintenance)
+    yield
+
+
+app = FastAPI(title="Jay Society Intelligence", version=__version__, docs_url=None, redoc_url=None, openapi_url=None,
+              lifespan=_lifespan)
 
 CSP = ("default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; "
        "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; "

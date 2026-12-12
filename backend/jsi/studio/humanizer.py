@@ -94,7 +94,7 @@ async def ai_rewrite(text: str, context: str = "") -> dict:
     if not ok:
         return {"available": False, "reason": f"AI rewrites are off: {why}"}
     r = await ai.call_json(session_scope, "caption", SYSTEM, {"context": context[:500], "caption": text[:1500]},
-                           SCHEMA, model=model, max_tokens=600, effort="low", est_input_tokens=500)
+                           SCHEMA, model=model)
     if not r["ok"]:
         return {"available": True, "error": r["error"]}
     tags = list(dict.fromkeys(re.findall(r"#\w+", text)))
