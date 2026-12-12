@@ -190,7 +190,8 @@ def culture_topics(pool: list[dict], known: list[str]) -> dict[str, list[dict]]:
 
 
 def influencer_patterns(db, cats: dict, watch: dict[str, str], now: dt.datetime) -> dict[str, list[dict]]:
-    """Watchlist creators' own recent videos that touch a category, relative to that creator's own recent median."""
+    """Watchlist creators' own recent videos that touch a category and did at least as well as that creator's own
+    recent median (a weak or off-topic post is not evidence of anything)."""
     if not watch:
         return {}
     from . import influencers
@@ -201,6 +202,9 @@ def influencer_patterns(db, cats: dict, watch: dict[str, str], now: dt.datetime)
         views = [v.views for v in vs if v.views]
         med = statistics.median(views) if views else None
         for v in vs:
+            # context only from videos that beat the creator's own normal; photo posts are stream announcements
+            if not (med and v.views and v.views >= med) or "/photo/" in (v.url or ""):
+                continue
             text = fit.norm(v.caption)
             for key, c in cats.items():
                 if any(fit._has(text, t) for t in c.get("include_terms", [])):

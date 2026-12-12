@@ -20,7 +20,11 @@
   - 30% of the plan is held for on-demand tools: Analyze (10 credits), breakout search (5), handle check (5). Change it under More → Settings.
   - The rest is paced evenly over the days left in the vidIQ cycle. The reserve is released 2 days before the reset, because unused renewable credits expire.
   - Priority: (1) confirm unverified handles, (2) a weekly watchlist sweep (10 creators per 5-credit call), (3) breakout research per category, each category at most every 3 days.
-- **Optional AI caption rewrite:** add `ANTHROPIC_API_KEY` to `jsi-app` in Railway. It is capped at 300 calls a month (`HUMANIZER_MONTHLY_CALLS`). The free rules-based Humanizer always works.
+- **AI layer (off; needs your approval because an Anthropic account is a purchase):** one model (Claude Haiku 5.5) for idea concepts, caption rewrites and later classification. Turning it on needs both `ANTHROPIC_API_KEY` on `jsi-app` (typed in Railway) and the `ai_engine` setting `enabled: true`. Caps are in dollars (`monthly_usd_cap` max 5, default 2; `daily_usd_cap` max 1, default 0.30); a call that would cross a cap is refused. Expected use is well under $1 a month (see `docs/AI_ENGINE.md`). The free rules-based Humanizer always works.
+
+## Idea feedback
+- Every idea has six buttons. Tap again to undo. Effects are small, capped and fade after 90 days ("already done" hides that idea for 60 days).
+- Each idea shows "Your feedback" notes when a vote changed its score. `GET /api/feedback` shows the summary and saved ideas.
 
 ## Studio
 - **Video processing:** off by default. Turn it on in Studio. It runs FFmpeg inside `jsi-app`, with no extra service.

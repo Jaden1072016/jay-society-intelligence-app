@@ -217,3 +217,19 @@ def test_ai_cost_math_and_settings_limits():
             raise AssertionError(bad)
         except validate.Invalid:
             pass
+
+
+def test_influencer_context_only_cites_posts_that_beat_the_creators_normal(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from jsi import influencers, radar
+    rows = [NS(views=v, url=u, caption=c) for v, u, c in [
+        (9_000_000, "https://www.tiktok.com/@kaicenat/video/1", "reacting to the funniest rizz fails"),
+        (700_000, "https://www.tiktok.com/@kaicenat/photo/2", "watching rizz reaction stream today 6pm"),
+        (300_000, "https://www.tiktok.com/@kaicenat/video/3", "rizz reaction part 2"),
+        (5_000_000, "https://www.tiktok.com/@kaicenat/video/4", "minecraft marathon"),
+        (4_000_000, "https://www.tiktok.com/@kaicenat/video/5", "#kaicenat")]]
+    monkeypatch.setattr(influencers, "latest_rows", lambda db, handles, days=45: {"kaicenat": rows})
+    cats = {"rizz": {"include_terms": ["rizz"]}}
+    out = radar.influencer_patterns(None, cats, {"kaicenat": "Kai Cenat"}, dt.datetime.now(dt.timezone.utc))
+    assert [x["url"][-1] for x in out["rizz"]] == ["1"]  # the photo post and the below-median video are not evidence
